@@ -38,6 +38,7 @@ for date in l_date:
 
 # Do not assign to a date if not available
 problem += (lpDot((d_availability == 0).to_numpy(), dv_assign.to_numpy()) <= 0)
+
 # Penalize suboptimal assignment
 dv_assign_suboptimal = lpDot((d_availability == 1).to_numpy(), dv_assign.to_numpy())
 
@@ -63,7 +64,7 @@ for dr in l_dr:
 # Define objective function to be minimized
 problem += (c_outlier * lpSum(sv_outlier) \
           + c_continuity * lpSum(dv_continuity.to_numpy()) \
-          + c_assign_suboptimal * lpSum(dv_assign_suboptimal))
+          + c_assign_suboptimal * dv_assign_suboptimal)
 
 # Print problem
 #print('Problem')
@@ -81,11 +82,17 @@ print(v_objective)
 
 # Extract values from variable
 d_assign = pd.DataFrame(np.vectorize(value)(dv_assign), columns = l_dr, index = l_date).astype(bool)
-d_assign_date = pd.concat([pd.Series(d_assign.sum(axis = 1), index = l_date, name = 'count'),
+d_assign_optimal = pd.DataFrame((d_availability == 2) & d_assign, columns = l_dr, index = l_date)                         
+d_assign_suboptimal = pd.DataFrame((d_availability == 1) & d_assign, columns = l_dr, index = l_date)
+d_assign_date = pd.concat([pd.Series(d_assign.sum(axis = 1), index = l_date, name = 'c'),
                            pd.Series(d_assign.apply(lambda row: str(row[row].index.to_list()[0]), axis = 1), index = l_date, name = 'dr')],
                            axis = 1)                      
-d_assign_dr = pd.concat([pd.Series(d_assign.sum(axis = 0), index = l_dr, name = 'count'),
-                         pd.Series(d_assign.apply(lambda col: col[col].index.to_list(), axis = 0), index = l_dr, name = 'date')],
+d_assign_dr = pd.concat([pd.Series(d_assign.sum(axis = 0), index = l_dr, name = 'c_all'),
+                         pd.Series(d_assign.apply(lambda col: col[col].index.to_list(), axis = 0), index = l_dr, name = 'date_all'),
+                         pd.Series(d_assign_optimal.sum(axis = 0), index = l_dr, name = 'c_opt'),
+                         pd.Series(d_assign_optimal.apply(lambda col: col[col].index.to_list(), axis = 0), index = l_dr, name = 'date_opt'),
+                         pd.Series(d_assign_suboptimal.sum(axis = 0), index = l_dr, name = 'c_sub'),
+                         pd.Series(d_assign_suboptimal.apply(lambda col: col[col].index.to_list(), axis = 0), index = l_dr, name = 'date_sub')],
                          axis = 1)
 
 d_continuity = pd.DataFrame(np.vectorize(value)(dv_continuity), index = l_date[:(-min_interval + 1)], columns = l_dr)
