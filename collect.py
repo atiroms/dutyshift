@@ -43,7 +43,7 @@ from helper import *
 # Read data
 ###############################################################################
 f_answer = os.listdir(os.path.join(p_month, 'src'))
-f_answer = [f for f in f_answer if '（回答）' in f][0]
+f_answer = [f for f in f_answer if 'dutyshift' in f][0]
 d_availability_src = pd.read_csv(os.path.join(p_month, 'src',f_answer))
 
 d_member = pd.read_csv(os.path.join(p_month, 'member.csv'))
@@ -144,5 +144,5 @@ d_info = d_availability[['id_member','name_jpn_full','designation','assign_twice
 d_availability = d_availability[['id_member','name_jpn_full'] + list(dict_l_availability.keys())]
 
 for p_save in [p_month, p_data]:
-    d_availability.to_csv(os.path.join(p_save, 'availability.csv'), index = False)
+    d_availability.to_csv(os.path.join(p_save, 'availability_src.csv'), index = False)
     d_info.to_csv(os.path.join(p_save, 'info.csv'), index = False)
