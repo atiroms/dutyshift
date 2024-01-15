@@ -16,8 +16,8 @@ from googleapiclient.errors import HttpError
 ###############################################################################
 # Parameters
 ###############################################################################
-year_plan = 2023
-month_plan = 9
+year_plan = 2024
+month_plan = 1
 
 sheet_id = "1glzf0fM1jyAZffFE7l7SHE26m3M4QBI5AAOsdSlmHxE"
 sheet_name = "response"
@@ -78,6 +78,7 @@ d_replace['duty'] = [dict_replace[duty] for duty in d_replace['duty']]
 
 ###############################################################################
 # Check data and delete duplication
+# d_replace_checked as result
 ###############################################################################
 # Delete duplicate data in d_replace
 l_replace_checked = []
@@ -99,15 +100,19 @@ for id, row in d_replace_checked.iterrows():
 
 d_replace_checked.index = [i for i in range(len(d_replace_checked))]
 
-d_replace_print = d_replace_checked[['month', 'date', 'duty', 'name_jpn_src', 'name_jpn']]
-d_replace_print.columns = ['month', 'date', 'duty', 'before', 'after']
+if len(d_replace_checked) > 0:
+    d_replace_print = d_replace_checked[['month', 'date', 'duty', 'name_jpn_src', 'name_jpn']]
+    d_replace_print.columns = ['month', 'date', 'duty', 'before', 'after']
 
-print('Replacing:')
-d_replace_print
+    print('Replacing:')
+    print(d_replace_print)
+else:
+    print('No new data detected')
 
 
 ###############################################################################
 # Replace data
+# update d_assign_duty according to d_replace_checked
 ###############################################################################
 
 # OPTIONAL: specify which replacement to execute
@@ -118,7 +123,6 @@ d_replace_print
 for id, row in d_replace_checked.iterrows():
     d_assign_date_duty.loc[(d_assign_date_duty['date'] == row['date']) & (d_assign_date_duty['duty'] == row['duty']), ['id_member','name','name_jpn']] = row[['id_member','name','name_jpn']].tolist()
 
-d_assign = pd.read_csv(os.path.join(p_month, 'assign.csv'), index_col = 0)
 d_availability = pd.read_csv(os.path.join(p_month, 'availability.csv'), index_col = 0)
 d_date_duty = pd.read_csv(os.path.join(p_month, 'date_duty.csv'))
 d_lim_exact = pd.read_csv(os.path.join(p_month, 'lim_exact.csv'), index_col = 0)
@@ -130,8 +134,8 @@ for p_save in [p_month, p_data]:
 
 d_cal = pd.read_csv(os.path.join(p_month, 'calendar.csv'))
 
-d_assign_date_print, d_assign_member, d_deviation, d_deviation_summary, d_score_current, d_score_total, d_score_print =\
-    convert_result(p_month, p_data, d_assign, d_assign_date_duty, d_availability, 
+d_assign, d_assign_date_print, d_assign_member, d_deviation, d_deviation_summary, d_score_current, d_score_total, d_score_print =\
+    convert_result(p_month, p_data, d_assign_date_duty, d_availability, 
                    d_member, d_date_duty, d_cal, l_class_duty, l_type_score, d_lim_exact)
 
 

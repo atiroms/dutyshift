@@ -16,8 +16,8 @@ from googleapiclient.errors import HttpError
 ###############################################################################
 # Parameters
 ###############################################################################
-year_plan = 2023
-month_plan = 9
+year_plan = 2024
+month_plan = 1
 
 t_sleep = 600
 
@@ -98,6 +98,7 @@ l_result_event = []
 l_member = sorted(list(set(d_date_duty['id_member'])))
 
 for id_member in l_member:
+    print('Member ID:', str(id_member))
     d_date_duty_member = d_date_duty[d_date_duty['id_member'] == id_member]
 
     for _, row in d_date_duty_member.iterrows():

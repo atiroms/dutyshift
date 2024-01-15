@@ -9,8 +9,8 @@ import os
 # Parameters
 ###############################################################################
 # Unfixed parameters
-year_plan = 2023
-month_plan = 9
+year_plan = 2024
+month_plan = 1
 
 
 ###############################################################################
@@ -34,7 +34,7 @@ else:
 ###############################################################################
 # Check available member of a certain date_duty
 ###############################################################################
-date_duty = '2_day'
+date_duty = '8_day'
 
 d_member = pd.read_csv(os.path.join(p_month, 'member.csv'), index_col = 0)
 d_availability = pd.read_csv(os.path.join(p_month, 'availability.csv'))
@@ -54,7 +54,7 @@ print(d_check_availability)
 ###############################################################################
 # Check available date_duty of a certain member
 ###############################################################################
-id_member = 34
+id_member = 7
 
 d_availability = pd.read_csv(os.path.join(p_month, 'availability.csv'))
 d_availability.index = d_availability['date_duty']

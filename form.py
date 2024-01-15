@@ -9,9 +9,9 @@ import os, datetime
 # Parameters
 ###############################################################################
 # Unfixed parameters
-year_plan = 2023
-month_plan = 9
-l_holiday = [18]
+year_plan = 2024
+month_plan = 1
+l_holiday = [1, 2, 3, 8]
 l_date_ect_cancel = []
 
 # Fixed parameters

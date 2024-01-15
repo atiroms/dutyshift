@@ -4,14 +4,17 @@
 ###############################################################################
 import numpy as np, pandas as pd
 import os, datetime
+from helper import read_member
 
 
 ###############################################################################
 # Parameters
 ###############################################################################
-year_plan = 2023
-month_plan = 9
-
+year_plan = 2024
+month_plan = 1
+#address_response = "https://docs.google.com/spreadsheets/d/1zfubUfk7_fs3O-u0HFFH1yVlqonfeMjrccNu4ubgbbg/edit?resourcekey#gid=1662573061"
+#address_response = "https://docs.google.com/spreadsheets/d/18enxLaXnQ8YSGEBEZCPEVvOQFtz8W9ktYt2L0Qh9wIM/edit?resourcekey#gid=1314164618"
+address_response = "https://docs.google.com/spreadsheets/d/1kQ-5CSB1tyoa8tQKnXxyLJGs26O-PB6fapb_woeQOqc/edit?resourcekey#gid=85558763"
 
 ###############################################################################
 # Script path
@@ -42,12 +45,11 @@ from helper import *
 ###############################################################################
 # Read data
 ###############################################################################
-f_answer = os.listdir(os.path.join(p_month, 'src'))
-f_answer = [f for f in f_answer if 'dutyshift' in f][0]
-d_availability_src = pd.read_csv(os.path.join(p_month, 'src',f_answer))
+sheet_id = address_response.split('/')[5]
+name_sheet = "FormResponses1"
+d_availability_src = pd.read_csv(f"https://docs.google.com/spreadsheets/d/{sheet_id}/gviz/tq?tqx=out:csv&sheet={name_sheet}")
 
-d_member = pd.read_csv(os.path.join(p_month,'src', 'member.csv'))
-d_member['name_jpn_full'] = d_member['name_jpn_full'].str.replace('　',' ')
+d_member = read_member(p_root, year_plan, month_plan)
 
 
 ###############################################################################
@@ -96,6 +98,7 @@ for key_day, item_day in dict_jpnday.items():
             dict_l_weekly[str(key_day) + '_' + key_duty] = l_availability
 d_weekly = pd.DataFrame(dict_l_weekly)
 
+# Apply weekly pattern to list of date_duty
 dict_l_availability = {}
 for idx, row in d_cal_duty.iterrows(): # Iterate over date_duty's
     title_dateduty = row['title_dateduty']
@@ -178,3 +181,4 @@ d_availability = d_availability[['id_member','name_jpn_full'] + list(dict_l_avai
 for p_save in [p_month, p_data]:
     d_availability.to_csv(os.path.join(p_save, 'availability_src.csv'), index = False)
     d_info.to_csv(os.path.join(p_save, 'info.csv'), index = False)
+    d_member.to_csv(os.path.join(p_save, 'member.csv'), index = False)
