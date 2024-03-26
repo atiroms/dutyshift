@@ -18,6 +18,7 @@ def read_member(p_root, year_plan, month_plan):
     d_member = d_member_src.iloc[3:,:]
     d_member.columns = d_member_src.iloc[2,:].tolist()
     d_member.index = [i for i in range(len(d_member))]
+    d_member = d_member.copy()
     d_member.loc[:, 'name_jpn_full'] = d_member.loc[:, 'name_jpn_full'].str.replace('　',' ')
 
     return d_member
@@ -456,8 +457,10 @@ def prep_forms2(p_month, p_data, d_cal, dict_duty):
         l_duty_title = dict_title_duty[title]
         l_dateduty_holiday = d_cal_duty.loc[d_cal_duty['duty'].isin(l_duty_title) & d_cal_duty['holiday_wday'], 'title_dateduty'].tolist()
         l_dateduty = d_cal_duty.loc[d_cal_duty['duty'].isin(l_duty_title) & ~d_cal_duty['holiday_wday'], 'title_dateduty'].tolist()
-        dict_l_form[title + '_holiday'] = l_dateduty_holiday
-        dict_l_form[title + '_others'] = l_dateduty
+        if len(l_dateduty_holiday) > 0:
+            dict_l_form[title + '_holiday'] = l_dateduty_holiday
+        if len(l_dateduty) > 0:
+            dict_l_form[title + '_others'] = l_dateduty
     d_form = pd.DataFrame(dict([(key, pd.Series(l_form)) for key, l_form in dict_l_form.items() ]))
     # Save data
     for p_save in [p_month, p_data]:
