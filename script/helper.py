@@ -60,17 +60,19 @@ def read_member(p_root, year_plan, month_plan):
 ################################################################################
 def skip_date_duty(d_date_duty, d_availability, d_availability_ratio, d_assign_manual, l_date_duty_skip_manual):
     l_date_duty_unavailable = d_availability_ratio.loc[d_availability_ratio['available'] == 0,:].index.tolist()
+    l_date_duty_unavailable_notoc = [date_duty for date_duty in l_date_duty_unavailable if not 'oc' in date_duty]
     l_date_duty_manual_assign = d_assign_manual.loc[~d_assign_manual['id_member'].isna(), 'date_duty'].tolist()
     if len(l_date_duty_unavailable) > 0:
         print('No member available for:', l_date_duty_unavailable)
+        print('of which', l_date_duty_unavailable_notoc, 'are not OC')
     if len(l_date_duty_manual_assign) > 0:
         print('Manually assigned member(s) for:', l_date_duty_manual_assign)
         for date_duty in l_date_duty_manual_assign:
             id_member = d_assign_manual.loc[d_assign_manual['date_duty'] == date_duty, 'id_member'].tolist()[0]
             d_availability.loc[date_duty, id_member] = 1
             print(date_duty, ' manually set to ', id_member)
-    # Skip date_duty for which no one is available, and not manually assigned
-    l_date_duty_skip = [date_duty for date_duty in l_date_duty_unavailable if not date_duty in l_date_duty_manual_assign]
+    # Skip date_duty for which (no one is available, except OC), and not manually assigned
+    l_date_duty_skip = [date_duty for date_duty in l_date_duty_unavailable_notoc if not date_duty in l_date_duty_manual_assign]
     
     # Skip duties in specified date
     l_date_duty = d_date_duty.loc[:, 'date_duty'].tolist()
@@ -91,7 +93,7 @@ def skip_date_duty(d_date_duty, d_availability, d_availability_ratio, d_assign_m
     
     d_date_duty = d_date_duty.loc[~d_date_duty['date_duty'].isin(l_date_duty_skip),:]
     d_availability = d_availability.loc[~d_availability.index.isin(l_date_duty_skip),:]
-    return d_date_duty, d_availability, l_date_duty_unavailable, l_date_duty_manual_assign, l_date_duty_skip
+    return d_date_duty, d_availability, l_date_duty_unavailable, l_date_duty_unavailable_notoc, l_date_duty_manual_assign, l_date_duty_skip
 
 
 ################################################################################
@@ -110,7 +112,10 @@ def prep_assign_previous(p_root, year_plan, month_plan):
     d_month = '{year:0>4d}{month:0>2d}'.format(year = year_previous, month = month_previous)
     d_assign_date_duty = pd.read_csv(os.path.join(p_root, 'Dropbox/dutyshift', d_month, 'assign_date_duty.csv'))
 
-    d_assign_date_duty = d_assign_date_duty[d_assign_date_duty['cnt'] ==1]
+    if 'cnt' in d_assign_date_duty.columns:
+        d_assign_date_duty = d_assign_date_duty[d_assign_date_duty['cnt'] == 1]
+    elif 'status' in d_assign_date_duty.columns:
+        d_assign_date_duty = d_assign_date_duty[d_assign_date_duty['status'] == 'assigned']
     n_date_duty = d_assign_date_duty.shape[0]
     max_date = d_assign_date_duty['date'].max()
     d_assign_date_duty['date_minus'] = d_assign_date_duty['date'] - max_date
@@ -228,22 +233,27 @@ def optimize_count(d_member, s_cnt_class_duty, d_lim_hard, d_score_past, d_score
 
     # Solve problem
     prob_cnt.solve()
-    v_objective = value(prob_cnt.objective)
-    print('Solved: ' + str(LpStatus[prob_cnt.status]) + ', ' + str(round(v_objective, 2)))
-
-    # Extract data
-    d_lim_exact = pd.DataFrame(np.vectorize(value)(dv_lim_exact),
-                               columns = dv_lim_exact.columns, index = dv_lim_exact.index)
-    d_score_current = pd.DataFrame(np.vectorize(value)(dv_score_current),
-                                   columns = dv_score_current.columns, index = dv_score_current.index)
-    d_score_total = pd.DataFrame(np.vectorize(value)(dv_score_total),
-                                 columns = dv_score_total.columns, index = dv_score_total.index)
-    d_sigma_diff_score_current = pd.DataFrame(np.vectorize(value)(dv_sigma_diff_score_current),
-                                              columns = dv_sigma_diff_score_current.columns, index = dv_sigma_diff_score_current.index)
-    d_sigma_diff_score_total = pd.DataFrame(np.vectorize(value)(dv_sigma_diff_score_total),
-                                            columns = dv_sigma_diff_score_total.columns, index = dv_sigma_diff_score_total.index)
-
-    return d_lim_exact, d_score_current, d_score_total, d_sigma_diff_score_current, d_sigma_diff_score_total
+    str_status = str(LpStatus[prob_cnt.status])
+    loss_opt = value(prob_cnt.objective)
+    if str_status == 'Optimal':
+        status_opt = True
+        #print('Solved, ' + str(round(loss_solution, 2)))
+        # Extract data
+        d_lim_exact = pd.DataFrame(np.vectorize(value)(dv_lim_exact),
+                                columns = dv_lim_exact.columns, index = dv_lim_exact.index)
+        d_score_current = pd.DataFrame(np.vectorize(value)(dv_score_current),
+                                    columns = dv_score_current.columns, index = dv_score_current.index)
+        d_score_total = pd.DataFrame(np.vectorize(value)(dv_score_total),
+                                    columns = dv_score_total.columns, index = dv_score_total.index)
+        d_sigma_diff_score_current = pd.DataFrame(np.vectorize(value)(dv_sigma_diff_score_current),
+                                                columns = dv_sigma_diff_score_current.columns, index = dv_sigma_diff_score_current.index)
+        d_sigma_diff_score_total = pd.DataFrame(np.vectorize(value)(dv_sigma_diff_score_total),
+                                                columns = dv_sigma_diff_score_total.columns, index = dv_sigma_diff_score_total.index)
+        return status_opt, loss_opt, d_lim_exact, d_score_current, d_score_total, d_sigma_diff_score_current, d_sigma_diff_score_total
+    else:
+        #print('Failed to solve')
+        status_opt = False
+        return [status_opt] + [None] * 6
 
 
 ################################################################################
@@ -290,38 +300,35 @@ def prep_member2(p_root, p_month, p_data, l_class_duty, year_plan, month_plan, y
 ################################################################################
 # Extract data from optimized variables
 ################################################################################
-def extract_assignment(p_month, p_data, year_plan, month_plan, dv_assign, d_member, d_date_duty, dict_score_duty):
+#def extract_assignment(p_month, p_data, year_plan, month_plan, dv_assign, d_member, d_date_duty_noskip, dict_score_duty):
+def extract_assignment(p_month, p_data, year_plan, month_plan, dv_assign, d_date_duty_noskip, l_date_duty_skip):
     # Convert variables to fixed values
     d_assign = pd.DataFrame(np.vectorize(value)(dv_assign),
                             index = dv_assign.index, columns = dv_assign.columns).astype(bool)
 
     # Assignments with date_duty as row
     d_assign_date_duty = pd.concat([pd.Series(d_assign.index, index = d_assign.index, name = 'date_duty'),
-                                    pd.Series(d_assign.sum(axis = 1), name = 'cnt'),
+                                    #pd.Series(d_assign.sum(axis = 1), name = 'cnt'),
                                     pd.Series(d_assign.apply(lambda row: row[row].index.to_list(), axis = 1), name = 'id_member')],
                                     axis = 1)
     d_assign_date_duty.index = range(len(d_assign_date_duty))
     d_assign_date_duty['id_member'] = d_assign_date_duty['id_member'].apply(lambda x: x[0] if len(x) > 0 else np.nan)
-    d_assign_date_duty = pd.merge(d_assign_date_duty, d_member.loc[:,['id_member','name_jpn','name']], on = 'id_member', how = 'left')
-    d_assign_date_duty = pd.merge(d_assign_date_duty, d_date_duty, on = 'date_duty', how = 'left')
-    d_assign_date_duty = d_assign_date_duty.loc[:,['date_duty', 'date','duty', 'id_member','name','name_jpn','cnt']]
-
-    # Score calculation
-    #d_score_duty = pd.read_csv(os.path.join(p_root, 'Dropbox/dutyshift/config/score_duty.csv'))
-    d_score_duty = pd.DataFrame(dict_score_duty)
-    l_type_score = [col for col in d_score_duty.columns if col != 'duty']
-    d_assign_date_duty = pd.merge(d_assign_date_duty, d_score_duty, on = 'duty', how = 'left')
+    d_assign_date_duty = pd.merge(d_date_duty_noskip, d_assign_date_duty, on = 'date_duty', how = 'left')
     d_assign_date_duty['year'] = year_plan
     d_assign_date_duty['month'] = month_plan
+    d_assign_date_duty['status'] = 'assigned'
+    d_assign_date_duty.loc[np.isnan(d_assign_date_duty['id_member']), 'status'] = 'unnecessary'
+    d_assign_date_duty.loc[d_assign_date_duty['date_duty'].isin(l_date_duty_skip), 'status'] = 'skipped'
+    d_assign_date_duty = d_assign_date_duty.loc[:,['date_duty', 'year', 'month', 'date', 'duty', 'id_member', 'status']]
 
     for p_save in [p_month, p_data]:
-        d_assign.to_csv(os.path.join(p_save, 'assign.csv'), index = True)
         d_assign_date_duty.to_csv(os.path.join(p_save, 'assign_date_duty.csv'), index = False)
 
-    return d_assign, d_assign_date_duty
+    return d_assign_date_duty
 
 
-def extract_closeduty(p_month, p_data, dict_dv_closeduty, d_member, dict_closeduty):
+def extract_closeduty(p_month, p_data, dict_dv_closeduty, d_assign_date_duty, d_member, dict_closeduty):
+
     dict_d_closeduty = {}
     for closeduty in dict_dv_closeduty.keys():
         d_closeduty = pd.DataFrame(np.vectorize(value)(dict_dv_closeduty[closeduty]),
@@ -329,19 +336,28 @@ def extract_closeduty(p_month, p_data, dict_dv_closeduty, d_member, dict_closedu
         dict_d_closeduty[closeduty] = d_closeduty
 
     # Closeduty
-    l_closeduty = []
+    l_date_duty_close = []
     for closeduty in dict_d_closeduty.keys():
+        l_duty_close = dict_closeduty[closeduty]['l_duty']
         for member in d_member['id_member'].tolist():
             if member in dict_d_closeduty[closeduty].columns:
                 s_closeduty = dict_d_closeduty[closeduty][member]
                 l_date_closeduty = s_closeduty[s_closeduty > 0].index.tolist()
                 thr_soft = dict_closeduty[closeduty]['thr_soft']
                 for date_start in l_date_closeduty:
-                    date_end = date_start + thr_soft -1
-                    l_closeduty.append([closeduty, member, date_start, date_end])
-    d_closeduty = pd.DataFrame(l_closeduty, columns = ['type_duty', 'id_member', 'date_start', 'date_end'])
+                    date_end = date_start + thr_soft - 1
+                    l_date_duty_close_member = d_assign_date_duty.loc[(d_assign_date_duty['id_member'] == member)
+                                                             & (d_assign_date_duty['date'] >= date_start) & (d_assign_date_duty['date'] <= date_end)
+                                                             & (d_assign_date_duty['duty'].isin(l_duty_close)) & (d_assign_date_duty['duty'].isin(l_duty_close)),'date_duty'].tolist()
+                    l_date_duty_close += l_date_duty_close_member
+                    #l_closeduty.append([closeduty, member, date_start, date_end])
+    #d_closeduty = pd.DataFrame(l_closeduty, columns = ['type_duty', 'id_member', 'date_start', 'date_end'])
+    #d_closeduty = pd.merge(d_closeduty, d_member[['id_member', 'name_jpn']], on = 'id_member', how = 'left')
+    #d_closeduty = d_closeduty[['type_duty', 'id_member', 'name_jpn', 'date_start', 'date_end']]
+    l_date_duty_close = list(set(l_date_duty_close))
+    d_closeduty = d_assign_date_duty.loc[d_assign_date_duty['date_duty'].isin(l_date_duty_close), ['id_member', 'date_duty']]
     d_closeduty = pd.merge(d_closeduty, d_member[['id_member', 'name_jpn']], on = 'id_member', how = 'left')
-    d_closeduty = d_closeduty[['type_duty', 'id_member', 'name_jpn', 'date_start', 'date_end']]
+    d_closeduty['id_member'] = d_closeduty['id_member'].astype('int')
 
     for p_save in [p_month, p_data]:
         d_closeduty.to_csv(os.path.join(p_save, 'closeduty.csv'), index = False)
@@ -350,12 +366,12 @@ def extract_closeduty(p_month, p_data, dict_dv_closeduty, d_member, dict_closedu
 
 
 ################################################################################
-# Convert result
+# Convert assignment result
 ################################################################################
-def convert_result(p_month, p_data, d_assign_date_duty, d_availability, 
-                   d_member, d_date_duty, d_cal, l_class_duty, l_type_score, d_lim_exact):
+def convert_assignment(p_month, p_data, d_assign_date_duty, d_availability_noskip, 
+                   d_member, d_date_duty, d_cal, l_class_duty, dict_score_duty, d_lim_exact, d_lim_hard):
     # d_assign_date_duty >> d_assign
-    d_assign = pd.DataFrame(index = d_availability.index, columns = d_availability.columns)
+    d_assign = pd.DataFrame(index = d_availability_noskip.index, columns = d_availability_noskip.columns)
     for id, row in d_assign_date_duty.iterrows():
         date_duty = row['date_duty']
         id_member = row['id_member']
@@ -368,10 +384,14 @@ def convert_result(p_month, p_data, d_assign_date_duty, d_availability,
     # Assignments with date as row for printing
     d_assign_date_print = d_cal.loc[:,['title_date','date', 'em']].copy()
     d_assign_date_print[['am','pm','night','ocday','ocnight','ect']] = ''
-    for _, row in d_assign_date_duty.loc[d_assign_date_duty['cnt'] > 0].iterrows():
+    for _, row in d_assign_date_duty.loc[d_assign_date_duty['status'] != 'unnecessary'].iterrows():
         date = row['date']
         duty = row['duty']
-        name_jpn = row['name_jpn']
+        if row['status'] == 'assigned':
+            id_member = int(row['id_member'])
+            name_jpn = d_member.loc[d_member['id_member'] == id_member, 'name_jpn'].tolist()[0]
+        elif row['status'] == 'skipped':
+            name_jpn = '(未定)'
         if duty == 'day':
             d_assign_date_print.loc[d_assign_date_print['date'] == date, 'am'] = name_jpn
             d_assign_date_print.loc[d_assign_date_print['date'] == date, 'pm'] = name_jpn
@@ -379,6 +399,7 @@ def convert_result(p_month, p_data, d_assign_date_duty, d_availability,
             d_assign_date_print.loc[d_assign_date_print['date'] == date, 'night'] = name_jpn
         else:
             d_assign_date_print.loc[d_assign_date_print['date'] == date, duty] = name_jpn
+
     for date in d_assign_date_print.loc[d_assign_date_print['em'] == True, 'date'].tolist():
         d_assign_date_print.loc[d_assign_date_print['date'] == date, 'night'] += '(救急)'
     d_assign_date_print = d_assign_date_print.loc[:,['title_date','am','pm','night','ocday','ocnight','ect']]
@@ -386,8 +407,8 @@ def convert_result(p_month, p_data, d_assign_date_duty, d_availability,
 
     # d_assign, d_availability >> d_assign_member
     # Assignments with member as row
-    d_assign_optimal = pd.DataFrame((d_availability == 2) & d_assign, columns = d_assign.columns, index = d_assign.index)                         
-    d_assign_suboptimal = pd.DataFrame((d_availability == 1) & d_assign, columns = d_assign.columns, index = d_assign.index)
+    d_assign_optimal = pd.DataFrame((d_availability_noskip == 2) & d_assign, columns = d_assign.columns, index = d_assign.index)                         
+    d_assign_suboptimal = pd.DataFrame((d_availability_noskip == 1) & d_assign, columns = d_assign.columns, index = d_assign.index)
     #d_assign_error = pd.DataFrame((d_availability == 0) & d_assign, columns = l_member, index = d_assign.index)
     d_assign_member = pd.DataFrame({'id_member': [int(id) for id in d_assign.columns.tolist()],
                                     #'name_jpn': d_member.loc[d_member['id_member'].isin(l_member),'name_jpn'].tolist(),
@@ -402,27 +423,49 @@ def convert_result(p_month, p_data, d_assign_date_duty, d_availability,
 
     # d_assign_date_duty >> d_deviation, d_deviation_summary
     # Prepare deviation results
-    d_deviation = pd.concat([d_member[['id_member', 'name_jpn']], pd.DataFrame(index = d_member.index, columns = l_class_duty)], axis = 1)
+    #d_deviation = pd.concat([d_member[['id_member', 'name_jpn']], pd.DataFrame(index = d_member.index, columns = l_class_duty)], axis = 1)
+    col_deviation = [col + '_exact' for col in l_class_duty] + [col + '_hard' for col in l_class_duty]
+    d_deviation = pd.concat([d_member[['id_member', 'name_jpn']], pd.DataFrame(index = d_member.index, columns = col_deviation)], axis = 1)
     ll_deviation = []
     for member in d_assign.columns:
         s_assign_class = pd.merge(d_assign_date_duty.loc[d_assign_date_duty['id_member'] == member, :], d_date_duty,
                                   on = 'date_duty', how = 'left').sum(axis = 0)
         l_assign_class = s_assign_class[['class_' + class_duty for class_duty in l_class_duty]].tolist()
         l_assign_class = [int(class_member) for class_member in l_assign_class]
-        l_assign_class_target = d_lim_exact.loc[int(member), l_class_duty].tolist()
-        l_deviation_member = [a - b for a, b in zip(l_assign_class, l_assign_class_target)]
-        d_deviation.loc[d_deviation['id_member'] == int(member), l_class_duty] = l_deviation_member
-        for class_duty, deviation in zip(l_class_duty, l_deviation_member):
-            if deviation > 0 or deviation < 0:
-                ll_deviation.append([int(member), class_duty, int(deviation)])
-    d_deviation[l_class_duty] = d_deviation[l_class_duty].fillna(0).astype(int)
+        l_assign_class_target_exact = d_lim_exact.loc[int(member), l_class_duty].tolist()
+        l_assign_class_target_hard = d_lim_hard.loc[int(member), l_class_duty].tolist()
+        l_deviation_member_exact, l_deviation_member_hard = [], []
+        for value, target_exact, target_hard in zip(l_assign_class, l_assign_class_target_exact, l_assign_class_target_hard):
+            # Deviation from exact target
+            dev_exact = value - target_exact
+            l_deviation_member_exact.append(dev_exact)
+            # Deviation from hard limit (target range)
+            [target_min, target_max] = target_hard
+            if value > target_max:
+                dev_hard = value - target_max
+            elif value < target_min:
+                dev_hard = value - target_min
+            else:
+                dev_hard = 0
+            l_deviation_member_hard.append(dev_hard)
+        d_deviation.loc[d_deviation['id_member'] == int(member), [col + '_exact' for col in l_class_duty]] = l_deviation_member_exact
+        d_deviation.loc[d_deviation['id_member'] == int(member), [col + '_hard' for col in l_class_duty]] = l_deviation_member_hard
+        # Data for summary (only deviant result)
+        for class_duty, dev_exact, dev_hard in zip(l_class_duty, l_deviation_member_exact, l_deviation_member_hard):
+            if dev_exact > 0 or dev_exact < 0:
+                ll_deviation.append([int(member), class_duty, int(dev_exact), int(dev_hard)])
 
-    d_deviation_summary = pd.DataFrame(ll_deviation, columns = ['id_member', 'class_duty', 'deviation'])
+    d_deviation[col_deviation] = d_deviation[col_deviation].fillna(0).astype(int)
+
+    d_deviation_summary = pd.DataFrame(ll_deviation, columns = ['id_member', 'class_duty', 'deviation_exact', 'deviation_hard'])
     d_deviation_summary = pd.merge(d_deviation_summary, d_member[['id_member', 'name_jpn']], on = 'id_member', how = 'left')
-    d_deviation_summary = d_deviation_summary[['id_member', 'name_jpn', 'class_duty', 'deviation']]
+    d_deviation_summary = d_deviation_summary[['id_member', 'name_jpn', 'class_duty', 'deviation_exact', 'deviation_hard']]
 
     # d_assign_date_duty >> d_score_print, d_score_past, d_score_total
     # Score calculation
+    d_score_duty = pd.DataFrame(dict_score_duty)
+    l_type_score = [col for col in d_score_duty.columns if col != 'duty']
+    d_assign_date_duty = pd.merge(d_assign_date_duty, d_score_duty, on = 'duty', how = 'left')
     d_score_current = d_member.copy()
     for id_member in d_score_current['id_member'].tolist():
         d_score_member = d_assign_date_duty.loc[d_assign_date_duty['id_member'] == id_member, l_type_score]
@@ -443,14 +486,14 @@ def convert_result(p_month, p_data, d_assign_date_duty, d_availability,
     d_score_total = pd.concat([pd.DataFrame({'id_member': [int(id) for id in d_score_total.index.tolist()]},
                                             index = [int(id) for id in d_score_total.index.tolist()]),
                                d_score_total], axis = 1)
-    d_score_print = d_member[['id_member','name_jpn_full']].copy()
+    d_score_print = d_member[['id_member', 'name_jpn_full']].copy()
     d_score_print = pd.merge(d_score_print, d_score_current, on = 'id_member', how = 'left')
     d_score_print = pd.merge(d_score_print, d_score_total, on = 'id_member', how = 'left')
     d_score_print.columns = ['id_member', 'name_jpn'] + ['score_' + col for col in l_type_score] + ['score_sigma_' + col for col in l_type_score]
 
     for p_save in [p_month, p_data]:
         d_assign.to_csv(os.path.join(p_save, 'assign.csv'), index = True)
-        d_assign_date_print.to_csv(os.path.join(p_save, 'assign_date.csv'), index = False)
+        d_assign_date_print.to_csv(os.path.join(p_save, 'assign_print.csv'), index = False)
         d_assign_member.to_csv(os.path.join(p_save, 'assign_member.csv'), index = False)
         d_deviation.to_csv(os.path.join(p_save, 'deviation.csv'), index = False)
         d_deviation_summary.to_csv(os.path.join(p_save, 'deviation_summary.csv'), index = False)
@@ -464,18 +507,20 @@ def convert_result(p_month, p_data, d_assign_date_duty, d_availability,
 ################################################################################
 # Prepare data of member availability
 ################################################################################
+'''
 def prep_availability(p_month, p_data, d_date_duty, d_cal):
-    d_availability = pd.read_csv(os.path.join(p_month, 'availability_src.csv'))
-    d_availability.set_index('id_member', inplace=True)
-    d_availability.drop(['name_jpn_full'], axis = 1, inplace = True)
-    d_availability = d_availability.T
+    #d_availability = pd.read_csv(os.path.join(p_month, 'availability_src.csv'))
+    #d_availability.set_index('id_member', inplace = True)
+    #d_availability.drop(['name_jpn_full'], axis = 1, inplace = True)
+    #d_availability = d_availability.T
     #d_availability = pd.concat([pd.DataFrame({'id_member': d_availability.index}), d_availability], axis = 1)
+    d_availability = pd.read_csv(os.path.join(p_month, 'availability.csv'), index_col = 0)
+    d_availability.columns = [int(col) for col in d_availability.columns]
     
     d_availability_ratio = pd.DataFrame(index = d_availability.index, columns = ['total','available','ratio'])
     d_availability_ratio['total'] = d_availability.count(axis = 1)
     d_availability_ratio['available'] = d_availability.replace(2,1).sum(axis = 1)
     d_availability_ratio['ratio'] = d_availability_ratio['available'] / d_availability_ratio['total']
-    d_availability_ratio
 
     d_availability.fillna(0, inplace = True)
     l_date_ect = d_cal.loc[d_cal['ect'] == True, 'date'].tolist()
@@ -485,14 +530,14 @@ def prep_availability(p_month, p_data, d_date_duty, d_cal):
     d_availability = d_availability.loc[d_date_duty['date_duty'],:]
     d_availability = pd.concat([pd.DataFrame({'date_duty': d_availability.index}, index = d_availability.index), d_availability], axis = 1)
     for p_save in [p_month, p_data]:
-        d_availability.to_csv(os.path.join(p_save, 'availability.csv'), index = False)
+        #d_availability.to_csv(os.path.join(p_save, 'availability.csv'), index = False)
         d_availability_ratio.to_csv(os.path.join(p_save, 'availability_ratio.csv'), index = False)
 
     l_member = [col for col in d_availability.columns.to_list() if col != 'date_duty']
     d_availability = d_availability[l_member]
 
     return d_availability, l_member, d_availability_ratio
-
+'''
 
 ################################################################################
 # Prepare calendar of the month
@@ -600,6 +645,10 @@ def split_lim(d_lim, l_class_duty):
 # Calculate past scores
 ################################################################################
 def past_score(p_root, d_member, year_plan, month_plan, year_start, month_start, dict_score_duty):
+
+    d_score_duty = pd.DataFrame(dict_score_duty)
+    l_type_score = [col for col in d_score_duty.columns if col != 'duty']
+
     # Load Past assignments
     l_dir_pastdata = os.listdir(os.path.join(p_root, 'Dropbox/dutyshift'))
     l_dir_pastdata = [dir for dir in l_dir_pastdata if dir.startswith('20')]
@@ -617,24 +666,24 @@ def past_score(p_root, d_member, year_plan, month_plan, year_start, month_start,
             d_assign_date_duty_append = pd.read_csv(os.path.join(p_root, 'Dropbox/dutyshift', dir, 'assign_date_duty.csv'))
             d_assign_date_duty_append['year'] = year_dir
             d_assign_date_duty_append['month'] = month_dir
+            if 'cnt' in d_assign_date_duty_append.columns:
+                d_assign_date_duty_append = d_assign_date_duty_append[d_assign_date_duty_append['cnt'] == 1]
+            elif 'status' in d_assign_date_duty_append.columns:
+                d_assign_date_duty_append = d_assign_date_duty_append[d_assign_date_duty_append['status'] == 'assigned']
+                d_assign_date_duty_append = pd.merge(d_assign_date_duty_append, d_score_duty, how = 'left', on = 'duty')
             ld_assign_date_duty.append(d_assign_date_duty_append)
         d_assign_date_duty = pd.concat(ld_assign_date_duty)
 
-        d_assign_date_duty = d_assign_date_duty[d_assign_date_duty['cnt'] == 1]
+        #d_assign_date_duty = d_assign_date_duty[d_assign_date_duty['cnt'] == 1]
 
     # Calculate past scores of each member
-    #d_score_duty = pd.read_csv(os.path.join(p_root, 'Dropbox/dutyshift/config/score_duty.csv'))
-    d_score_duty = pd.DataFrame(dict_score_duty)
-    l_type_score = [col for col in d_score_duty.columns if col != 'duty']
 
     if len(l_dir_pastdata) > 0:
         d_score_past = d_member.copy()
         for id_member in d_score_past['id_member'].tolist():
-            d_score_member = d_assign_date_duty.loc[d_assign_date_duty['id_member'] == id_member,
-                                                    l_type_score]
+            d_score_member = d_assign_date_duty.loc[d_assign_date_duty['id_member'] == id_member, l_type_score]
             s_score_member = d_score_member.sum(axis = 0)
-            d_score_past.loc[d_score_past['id_member'] == id_member,
-                            l_type_score] = s_score_member.tolist()
+            d_score_past.loc[d_score_past['id_member'] == id_member, l_type_score] = s_score_member.tolist()
 
         d_score_past.index = d_score_past['id_member'].tolist()
         d_score_past = d_score_past[['id_member'] + l_type_score]

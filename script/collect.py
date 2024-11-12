@@ -2,15 +2,16 @@
 import numpy as np, pandas as pd
 import os, datetime
 from script.helper import *
+from script.check import *
 
-def collect_availability(lp_root, year_plan, month_plan, address_response, dict_jpnday, dict_duty_jpn):
+def collect_availability(lp_root, year_plan, month_plan, id_sheet_response, dict_jpnday, dict_duty_jpn):
 
     p_root, p_month, p_data = prep_dirs(lp_root, year_plan, month_plan, prefix_dir = 'clct')
 
     # Read data
-    sheet_id = address_response.split('/')[5]
+    #sheet_id = address_response.split('/')[5]
     name_sheet = "FormResponses1"
-    d_availability_src = pd.read_csv(f"https://docs.google.com/spreadsheets/d/{sheet_id}/gviz/tq?tqx=out:csv&sheet={name_sheet}")
+    d_availability_src = pd.read_csv(f"https://docs.google.com/spreadsheets/d/{id_sheet_response}/gviz/tq?tqx=out:csv&sheet={name_sheet}")
     d_member = read_member(p_root, year_plan, month_plan)
 
     # Check missing members
@@ -122,7 +123,7 @@ def collect_availability(lp_root, year_plan, month_plan, address_response, dict_
 
     # Index
     d_availability.index = d_availability['id_member'].tolist()
-    d_info = d_availability[['id_member','name_jpn_full','designation','assign_twice','request']].copy()
+    d_info = d_availability[['id_member','name_jpn_full','designation','assign_twice', 'request']].copy()
     d_availability = d_availability[['id_member','name_jpn_full'] + list(dict_l_availability.keys())]
 
     # Print missing
@@ -146,9 +147,42 @@ def collect_availability(lp_root, year_plan, month_plan, address_response, dict_
             if designation_form != designation_src:
                 print('Inconsistent designation status, ID:', member, designation_form, designation_src)
 
+    #d_availability = pd.read_csv(os.path.join(p_month, 'availability_src.csv'))
+    d_availability.set_index('id_member', inplace = True)
+    d_availability.drop(['name_jpn_full'], axis = 1, inplace = True)
+    d_availability = d_availability.T
+
+    d_availability.columns = [int(col) for col in d_availability.columns]
+    
+    # Ratio of available members
+    d_availability_ratio = pd.DataFrame(index = d_availability.index, columns = ['total','available','ratio'])
+    d_availability_ratio['total'] = d_availability.count(axis = 1)
+    d_availability_ratio['available'] = d_availability.replace(2,1).sum(axis = 1)
+    d_availability_ratio['ratio'] = d_availability_ratio['available'] / d_availability_ratio['total']
+
+    # Add ECT shifts availability
+    d_date_duty = pd.read_csv(os.path.join(p_month, 'date_duty.csv'))
+    d_cal = pd.read_csv(os.path.join(p_month, 'calendar.csv'))
+    d_availability.fillna(0, inplace = True)
+    l_date_ect = d_cal.loc[d_cal['ect'] == True, 'date'].tolist()
+    d_availability_ect = d_availability.loc[[str(date_ect) + '_am' for date_ect in l_date_ect], :]
+    d_availability_ect.index = ([str(date_ect) + '_ect' for date_ect in l_date_ect])
+    d_availability = pd.concat([d_availability, d_availability_ect], axis = 0)
+    d_availability = d_availability.loc[d_date_duty['date_duty'], :]
+    l_member = [col for col in d_availability.columns.to_list() if col != 'date_duty']
+    d_availability = d_availability[l_member]
+
+    # Availability per duty and availability per member
+    d_availability_duty = check_availability_duty(d_member, d_availability)
+    d_availability_member = check_availability_member(d_member, d_availability)
+
     for p_save in [p_month, p_data]:
-        d_availability.to_csv(os.path.join(p_save, 'availability_src.csv'), index = False)
+        #d_availability.to_csv(os.path.join(p_save, 'availability_src.csv'), index = False)
+        d_availability.to_csv(os.path.join(p_save, 'availability.csv'), index = True)
+        d_availability_ratio.to_csv(os.path.join(p_save, 'availability_ratio.csv'), index = True)
         d_info.to_csv(os.path.join(p_save, 'info.csv'), index = False)
         d_member.to_csv(os.path.join(p_save, 'member.csv'), index = False)
+        d_availability_duty.to_csv(os.path.join(p_save, 'availability_duty.csv'), index = True)
+        d_availability_member.to_csv(os.path.join(p_save, 'availability_member.csv'), index = False)
 
     return str_member_missing, str_mail_missing, d_availability, d_info, d_member

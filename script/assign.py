@@ -6,7 +6,7 @@ from ortoolpy import addbinvars
 from script.helper import *
 
 def optimize_count_and_assign(lp_root, year_plan, month_plan, year_start, month_start,
-                              l_type_score, l_class_duty, dict_c_diff_score_current, dict_c_diff_score_total,
+                              l_class_duty, dict_c_diff_score_current, dict_c_diff_score_total,
                               l_date_duty_skip_manual, dict_closeduty, ll_avoid_adjacent,
                               l_title_fulltime, l_date_duty_fulltime, type_limit,
                               c_assign_suboptimal, c_cnt_deviation, c_closeduty, dict_score_duty, dict_score_class):
@@ -16,8 +16,9 @@ def optimize_count_and_assign(lp_root, year_plan, month_plan, year_start, month_
     ###############################################################################
     # Optimize exact assignment count
     ###############################################################################
+    print('=' * 60 + '\nAssignment count optimization\n' + '-' * 60)
 
-    s_cnt_class_duty = pd.read_csv(os.path.join(p_month, 'cnt_class_duty.csv'), index_col=0).squeeze(1)
+    s_cnt_class_duty = pd.read_csv(os.path.join(p_month, 'cnt_class_duty.csv'), index_col = 0).squeeze(1)
 
     # Prepare data of member specs and assignment limits
     d_member, d_score_past, d_lim_hard, d_lim_soft, d_grp_score \
@@ -30,7 +31,7 @@ def optimize_count_and_assign(lp_root, year_plan, month_plan, year_start, month_
     d_score_class = pd.DataFrame(dict_score_class)
 
     # Optimize assignment counts except OC
-    print('Optimizing assignment count (non-OC)...')
+    status_opt_notoc, loss_opt_notoc,\
     d_lim_exact_notoc, d_score_current_notoc, d_score_total_notoc,\
     d_sigma_diff_score_current_notoc, d_sigma_diff_score_total_notoc = \
         optimize_count(d_member, s_cnt_class_duty, d_lim_hard, d_score_past,
@@ -38,14 +39,15 @@ def optimize_count_and_assign(lp_root, year_plan, month_plan, year_start, month_
                        l_type_score = ['ampm', 'daynight', 'ampmdaynight', 'ect'],
                        l_class_duty = ['ampm', 'daynight_tot', 'night_em', 'ect'])
 
+
     # Optimize assignment counts of OC
-    print('Optimizing assignment count (OC)...')
     ln_daynight = d_lim_exact_notoc['daynight_tot'].tolist()
     #l_designation = d_member.loc[d_member['id_member'].isin(l_member), 'designation'].tolist()
     l_designation = d_member['designation'].tolist()
     n_oc_required = int(sum([x * (y == False) for x, y in zip(ln_daynight, l_designation)]))
     s_cnt_class_duty['oc_tot'] = n_oc_required
 
+    status_opt_oc, loss_opt_oc,\
     d_lim_exact_oc, d_score_current_oc, d_score_total_oc,\
     d_sigma_diff_score_current_oc, d_sigma_diff_score_total_oc = \
         optimize_count(d_member, s_cnt_class_duty, d_lim_hard, d_score_past,
@@ -62,6 +64,11 @@ def optimize_count_and_assign(lp_root, year_plan, month_plan, year_start, month_
     d_score_current = pd.concat([d_score_current_notoc, d_score_current_oc], axis = 1)
     d_score_total = pd.concat([d_score_total_notoc, d_score_total_oc], axis = 1)
 
+    if status_opt_notoc & status_opt_oc:
+        print('Done, losses: ' + str(round(loss_opt_notoc, 2)) + '(non-OC), ' + str(round(loss_opt_oc, 2)) + '(OC)')
+    else:
+        print('Failed assignment count optimization')
+
     # Save data
     for p_save in [p_month, p_data]:
         d_lim_exact.to_csv(os.path.join(p_save, 'lim_exact.csv'), index = True)
@@ -72,23 +79,25 @@ def optimize_count_and_assign(lp_root, year_plan, month_plan, year_start, month_
     ###############################################################################
     # Load and prepare data for duty assignment
     ###############################################################################
+    print('=' * 60 + '\nMember assignment optimization\n' + '-' * 60)
     # Prepare data of member availability
-    d_date_duty = pd.read_csv(os.path.join(p_month, 'date_duty.csv'))
+    d_date_duty_noskip = pd.read_csv(os.path.join(p_month, 'date_duty.csv'))
     d_cal = pd.read_csv(os.path.join(p_month, 'calendar.csv'))
-    d_member = pd.read_csv(os.path.join(p_month, 'member.csv'), index_col = 0)
-    d_lim_exact = pd.read_csv(os.path.join(p_month, 'lim_exact.csv'), index_col = 0)
-    d_lim_hard = pd.read_csv(os.path.join(p_month, 'lim_hard.csv'), index_col = 0)
     d_assign_manual = pd.read_csv(os.path.join(p_month, 'assign_manual.csv'))
-    d_availability, l_member, d_availability_ratio = prep_availability(p_month, p_data, d_date_duty, d_cal)
+    d_info = pd.read_csv(os.path.join(p_month, 'info.csv'))
+    d_availability_noskip = pd.read_csv(os.path.join(p_month, 'availability.csv'), index_col = 0)
+    l_member = [int(member) for member in d_availability_noskip.columns]
+    d_availability_noskip.columns = l_member
+    d_availability_ratio = pd.read_csv(os.path.join(p_month, 'availability_ratio.csv'), index_col = 0)
     d_assign_previous = prep_assign_previous(p_root, year_plan, month_plan)
-    d_date_duty, d_availability, l_date_duty_unavailable, l_date_duty_manual_assign, l_date_duty_skip =\
-        skip_date_duty(d_date_duty, d_availability, d_availability_ratio, d_assign_manual, l_date_duty_skip_manual)
-
+    d_date_duty, d_availability, l_date_duty_unavailable, l_date_duty_unavailable_notoc, l_date_duty_manual_assign, l_date_duty_skip =\
+        skip_date_duty(d_date_duty_noskip, d_availability_noskip, d_availability_ratio, d_assign_manual, l_date_duty_skip_manual)
+    
+    print('-' * 60)
 
     ###############################################################################
     # Initialize assignment problem and model
     ###############################################################################
-    print('Optimizing assignment...')
     # Initialize model to be optimized
     prob_assign = LpProblem()
 
@@ -127,7 +136,9 @@ def optimize_count_and_assign(lp_root, year_plan, month_plan, year_start, month_
 
     # If non-designated member is assigned to ['day', 'night'] for the same date/time,
     # assign one member per date_duty for ['oc_day', 'oc_night']
+
     l_designation = []
+
     for member in l_member:
         l_designation.append(d_member.loc[d_member['id_member'] == member, 'designation'].tolist()[0])
     for duty in ['day', 'night']:
@@ -150,8 +161,7 @@ def optimize_count_and_assign(lp_root, year_plan, month_plan, year_start, month_
     l_fulltime = d_fulltime['fulltime'].tolist()
     #l_fulltime = [(title in ['limterm_instr', 'assist']) for title in l_fulltime]
     for date_duty_fulltime in l_date_duty_fulltime:
-        prob_assign += (lpSum(lpDot(dv_assign.loc[date_duty_fulltime].to_numpy(),
-                                    np.array(l_fulltime))) == 1)
+        prob_assign += (lpSum(lpDot(dv_assign.loc[date_duty_fulltime].to_numpy(), np.array(l_fulltime))) == 1)
 
 
     ###############################################################################
@@ -167,8 +177,9 @@ def optimize_count_and_assign(lp_root, year_plan, month_plan, year_start, month_
     for member in l_member:
         for class_duty in l_class_duty:
             lim_hard = d_lim_hard.loc[member, class_duty]
-            cnt_min = float(lim_hard[1:-1].split(', ')[0])
-            cnt_max = float(lim_hard[1:-1].split(', ')[1])
+            #cnt_min = float(lim_hard[1:-1].split(', ')[0])
+            #cnt_max = float(lim_hard[1:-1].split(', ')[1])
+            [cnt_min, cnt_max] = lim_hard
             cnt_target = d_lim_exact.loc[member, class_duty]
             if type_limit == 'ignore':
                 if ~np.isnan(cnt_min): # If limit is specified
@@ -201,6 +212,28 @@ def optimize_count_and_assign(lp_root, year_plan, month_plan, year_start, month_
                     prob_assign += (dv_deviation_target.loc[member, class_duty] >= (cnt_target - lpDot(dv_assign.loc[:, member], d_date_duty.loc[:, 'class_' + class_duty])))
 
     v_cnt_deviation = lpSum([lpSum(dv_deviation_target.to_numpy()), lpSum(dv_deviation_limit.to_numpy())])
+
+
+    ###############################################################################
+    # Student twice-assignation availability applied
+    ###############################################################################
+    for member in l_member:
+        assign_twice = d_info.loc[d_info['id_member'] == member, 'assign_twice'].tolist()[0]
+        if assign_twice == False:
+            prob_assign += (lpSum(dv_assign.loc[:, member]) <= 1)
+        elif assign_twice == True:
+            prob_assign += (lpSum(dv_assign.loc[:, member]) <= 2)
+
+    
+    ###############################################################################
+    # ECT subleader applicability
+    ###############################################################################
+    l_date_duty_ect = [date_duty for date_duty in d_date_duty['date_duty'].to_list() if date_duty.endswith('_ect')]
+    for member in l_member:
+        ect_subleader = d_member.loc[d_member['id_member'] == member, 'ect_subleader'].tolist()[0]
+        if ect_subleader == False:
+            for date_duty in l_date_duty_ect:
+                prob_assign += (dv_assign.loc[date_duty, member] == 0)
 
 
     ###############################################################################
@@ -293,7 +326,7 @@ def optimize_count_and_assign(lp_root, year_plan, month_plan, year_start, month_
     l_team = sorted(list(set(d_member['team'].to_list())))
     for date in l_date_ect:
         wday = d_cal.loc[d_cal['date'] == date, 'wday'].to_list()[0]
-        team_leader = d_member.loc[d_member['ect_leader'] == str(wday), 'team'].to_list()[0]
+        team_leader = d_member.loc[d_member['ect_leader'] == int(wday), 'team'].to_list()[0]
         if team_leader != '-':
             l_id_member_team = d_member.loc[d_member['team'] == team_leader, 'id_member'].to_list()
             for id_member in l_id_member_team:
@@ -316,24 +349,31 @@ def optimize_count_and_assign(lp_root, year_plan, month_plan, year_start, month_
 
     # Solve problem
     prob_assign.solve()
-    v_objective = value(prob_assign.objective)
-    print('Solved: ' + str(LpStatus[prob_assign.status]) + ', ' + str(round(v_objective, 2)))
 
+    # Result output
+    if str(LpStatus[prob_assign.status]) == 'Optimal':
+        print('Done, losses: ' + str(round(value(prob_assign.objective), 2)) + ' = ' + str(round(c_assign_suboptimal * value(v_assign_suboptimal), 2)) + ' + '
+              + str(round(c_cnt_deviation * value(v_cnt_deviation), 2)) + ' + ' + str(round(c_closeduty * value(v_closeduty), 2)))
+        print('(Total = Suboptimality + Count Deviation + Close duty)')
+        # Extract data
+        #d_assign, d_assign_date_duty =\
+        d_assign_date_duty =\
+            extract_assignment(p_month, p_data, year_plan, month_plan, dv_assign, d_date_duty_noskip, l_date_duty_skip)
 
-    ###############################################################################
-    # Extract data
-    ###############################################################################
-    d_assign, d_assign_date_duty =\
-        extract_assignment(p_month, p_data, year_plan, month_plan, dv_assign, d_member, d_date_duty, dict_score_duty)
+        d_assign, d_assign_date_print, d_assign_member, d_deviation, d_deviation_summary, d_score_current, d_score_total, d_score_print =\
+            convert_assignment(p_month, p_data, d_assign_date_duty, d_availability_noskip, 
+                           d_member, d_date_duty, d_cal, l_class_duty, dict_score_duty, d_lim_exact, d_lim_hard)
+        
+        d_closeduty = extract_closeduty(p_month, p_data, dict_dv_closeduty, d_assign_date_duty, d_member, dict_closeduty)
 
-    d_closeduty = extract_closeduty(p_month, p_data, dict_dv_closeduty, d_member, dict_closeduty)
+        print('-' * 60 + '\nDeviation from target:\n' + '-' * 60)
+        print(d_deviation_summary)
+        print('-' * 60 + '\nClose duties:\n' + '-' * 60)
+        print(d_closeduty)
+        print('-' * 60)
 
-    d_assign, d_assign_date_print, d_assign_member, d_deviation, d_deviation_summary, d_score_current, d_score_total, d_score_print =\
-        convert_result(p_month, p_data, d_assign_date_duty, d_availability, 
-                    d_member, d_date_duty, d_cal, l_class_duty, l_type_score, d_lim_exact)
+        return d_assign, d_assign_date_print, d_assign_member, d_deviation, d_score_print, d_closeduty
+    else:
+        print('Failed to solve')
 
-    #print(d_assign_date_print)
-    print('Deviation from target:')
-    print(d_deviation_summary)
-
-    return d_assign, d_assign_date_print, d_assign_member, d_deviation, d_score_print, d_closeduty
+        return [None] * 6
