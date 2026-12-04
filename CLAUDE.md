@@ -69,7 +69,18 @@ content in a titled `QGroupBox` any more (the Tab already names the stage); each
 (`_make_status_label()` / `_run_async(..., status=...)`), and its live output log — the pipeline
 functions themselves print their own stage-by-stage progress (e.g. `[2/4] Creating Google
 Form...`, ending `Done`):
-1. **Ask** — `script/form.py::prepare_form`, creates the availability Google Form
+1. **Ask** — `script/form.py::prepare_form`, builds the availability survey in one of two
+   modes picked by a "Survey" radio toggle on the tab (`mode='webapp'`, the default, or
+   `mode='form'`). **Web app**: writes `dutyshift/result/<year>/<month>/webform.json` (dates,
+   duties, which section each doctor answers, and each doctor's starting answer — slots their
+   admin-kept weekly schedule, the `weekly` tab of `config/member`, rules out start as 不可,
+   everything else 可; doctors only correct that calendar and mark 希望) and registers the
+   month in `dutyshift/config/webform_index.json` (every doctor's permanent access token — one
+   URL per doctor for good, the page has a month switcher — plus every published month; only the
+   newest is open for answers, earlier ones are read-only) for the Google Apps Script web app in `gas/` (deployed once by hand, its
+   `/exec` URL in `config.json`'s `url_webapp` — see `gas/README.md`), plus `webform_links.csv`,
+   and drafts one personal email per doctor carrying their own URL
+   (`script/webform.py`). **Google Form**: creates the availability Google Form
    (every question built from scratch via `forms.batchUpdate`, but the form file itself is a
    Drive **copy** of an empty settings-only template form — `id_template_form`, read fresh from
    Drive, `dutyshift/config/config.json`, on every click; see
@@ -87,8 +98,13 @@ Form...`, ending `Done`):
    holidays via `jpholiday`, with weekend cells locked on since weekends are always holidays
    automatically regardless of this selection. The deadline is also saved to Drive
    (`dutyshift/result/<year>/<month>/deadline.json`) for "Collect" to reuse.
-2. **Collect** — `script/collect.py::collect_availability`, parses form responses and drafts
-   (never sends) a reminder email Bcc'd to not-yet-answered doctors (wording from
+2. **Collect** — `script/collect.py::collect_availability`, parses survey responses — it
+   detects which survey the month folder holds (`webform.json` → the web app's
+   `webform_response/<id_member>.json` files via `script/webform.py::read_webform_responses`;
+   else the Google Form via `_parse_form_responses`; both present → error), both readers
+   returning the same shape — and drafts
+   (never sends) a reminder email to not-yet-answered doctors (Google Form: one Bcc'd draft; web
+   app: one personal draft each, with their own URL) (wording from
    `dutyshift/template/reminder.json`), reusing the deadline saved by "Ask" — no
    separate opt-in checkbox; it's a no-op once everyone has answered.
 3. **Assign** — `script/assign.py::optimize_count_and_assign`, runs the two-stage MILP. Its
@@ -144,8 +160,10 @@ old `lp_root`). Nothing under the Drive `dutyshift` folder is version-controlled
 | `script/parameter.py` | Fixed config: duty types, scoring weights, per-title duty eligibility, `str_email_button_html` (shared notification-email button styling). Edited rarely. Google resource IDs (`id_template_form`, `dict_itemid_form`, `id_calendar`) and every notification email's wording live on Drive instead — see `script/helper.py::load_drive_config`/`load_email_template` and the Drive folder layout bullet below. |
 | `script/helper.py` | Shared building blocks: calendar prep, roster loading/parsing, `load_drive_config`/`load_email_template` (Drive-backed config/email-template loaders, read fresh on every call), the Stage-1 count-optimization MILP (`optimize_count`), result extraction/CSV export (all via `script/drive_io.py`). |
 | `script/assign.py` | The Stage-2 assignment MILP (`build_assign_model`/`optimize_assign`) and orchestration (`optimize_count_and_assign`), including elastic infeasibility recovery. |
-| `script/form.py` | Creates the monthly availability Google Form. |
-| `script/collect.py` | Parses Google Form responses into an availability matrix. |
+| `script/form.py` | Builds the monthly availability survey: web app (via `script/webform.py`) or Google Form. |
+| `script/webform.py` | Web-app survey's Python side: builds/publishes `webform.json`, drafts personal emails, reads `webform_response/*.json`. |
+| `gas/` | The web app itself (Google Apps Script: `Code.gs` + `index`/`style`/`app.html`), deployed by hand; `gas/preview.py` renders it locally with sample data. See `gas/README.md`. |
+| `script/collect.py` | Parses survey responses (web app or Google Form) into an availability matrix. |
 | `script/notify.py` | Creates the assignment Google Sheet, drafts drop-in/fixed notification emails, and publishes/diffs the schedule against Google Calendar events. |
 | `script/replace.py` | Shift-swap request handling. |
 | `script/check.py` | Small sanity-check helpers. |
@@ -164,10 +182,13 @@ old `lp_root`). Nothing under the Drive `dutyshift` folder is version-controlled
 - Holidays are passed per-run as a plain list of day-of-month integers (`l_holiday`); weekends
   are always holidays automatically.
 - **Drive folder layout**: `dutyshift/config/member` (roster, a native Google Sheet with one
-  tab per month, `member_<yyyymm>`); `dutyshift/config/config.json` (`id_template_form`,
-  `id_calendar`, `l_email_extra_fixed`, `url_replace_form` — read fresh from Drive by
+  tab per month, `member_<yyyymm>`, plus a `weekly` tab — each doctor's regular weekly
+  unavailability, cells blank / `×` / `×第1,3`, read by `script/webform.py::read_weekly_schedule`); `dutyshift/config/config.json` (`id_template_form`,
+  `id_calendar`, `l_email_extra_fixed`, `url_replace_form`, `url_webapp` — read fresh from Drive by
   `script/helper.py::load_drive_config` on every call and edited directly on Drive, no code
-  change needed); `dutyshift/template/<name>.json` (one file
+  change needed); `dutyshift/config/webform_index.json` (web-app survey: permanent per-doctor
+  tokens and the published months — written by "Ask", see `script/webform.py`);
+  `dutyshift/template/<name>.json` (one file
   per notification email — `announce`/`reminder`/`dropin`/`fixed`, each `{subject, body,
   button_label}` — same seed-on-first-read pattern via `script/helper.py::load_email_template`);
   `dutyshift/result/<year>/

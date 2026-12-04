@@ -1,0 +1,342 @@
+/**
+ * dutyshift 当直希望調査 Web アプリ (Google Apps Script)
+ *
+ * Deployed once, by hand, as a web app ("Execute as: Me", "Who has access: Anyone") -- see
+ * gas/README.md. It never talks to the Python side directly; the two only share Drive files
+ * under dutyshift/:
+ *
+ *   config/webform_index.json     written by Python ("Ask", script/webform.py): every doctor's
+ *                                 permanent token, and every published month with the doctors
+ *                                 it covers. The newest month is open; earlier ones read-only.
+ *   result/<yyyy>/<mm>/webform.json
+ *                                 written by Python: that month's dates/duties and sections,
+ *                                 and each doctor's starting answer (the slots their weekly
+ *                                 schedule rules out start as 不可, the rest as 可).
+ *   result/<yyyy>/<mm>/webform_response/<id_member>.json
+ *                                 written here on every submission (latest answer only), plus
+ *                                 one timestamped copy per submission in .../history/.
+ *
+ * A doctor's URL is <this web app's /exec URL>?t=<token>, the same every month; &ym=<yyyymm>
+ * picks a month (default: the newest one they are part of). The token is the only credential:
+ * it selects the doctor, and this script only ever sends a doctor their own data -- never other
+ * doctors' names, tokens or answers.
+ */
+
+const ROOT_FOLDER_NAME = 'dutyshift';
+const SPEC_FILENAME = 'webform.json';
+const INDEX_FILENAME = 'webform_index.json';
+const RESPONSE_FOLDER_NAME = 'webform_response';
+const HISTORY_FOLDER_NAME = 'history';
+const MAX_REQUEST_LENGTH = 2000;
+// Optional Script Property: the dutyshift folder's Drive id, if it isn't a top-level
+// "dutyshift" folder in My Drive.
+const PROP_ROOT_FOLDER_ID = 'DUTYSHIFT_FOLDER_ID';
+
+
+/* ---------------------------------------------------------------- entry points */
+
+function doGet(e) {
+  const params = (e && e.parameter) || {};
+  try {
+    const ctx = loadContext_(params.t, params.ym);
+    const payload = buildPayload_(ctx);
+    const tmpl = HtmlService.createTemplateFromFile('index');
+    tmpl.payloadJson = toScriptJson_(payload);
+    return tmpl.evaluate()
+      .setTitle(payload.title)
+      .addMetaTag('viewport', 'width=device-width, initial-scale=1');
+  } catch (err) {
+    return errorPage_(err);
+  }
+}
+
+/** Called from the page via google.script.run. Returns {submitted_at}. */
+function submitResponse(ym, token, answer) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const ctx = loadContext_(token, ym);
+    if (ctx.ym !== ym || !ctx.editable) throw userError_('この月の受付は終了しています。');
+    const clean = validateAnswer_(ctx, answer);
+    const now = new Date();
+    const record = Object.assign({
+      version: 1,
+      id_member: ctx.member.id_member,
+      name: ctx.member.name,
+      submitted_at: now.toISOString(),
+    }, clean);
+    const json = JSON.stringify(record, null, 2);
+
+    const folder = getOrCreateFolder_(ctx.monthFolder, RESPONSE_FOLDER_NAME);
+    writeFile_(folder, String(ctx.member.id_member) + '.json', json);
+    const stamp = Utilities.formatDate(now, 'Asia/Tokyo', 'yyyyMMdd_HHmmss');
+    getOrCreateFolder_(folder, HISTORY_FOLDER_NAME)
+      .createFile(String(ctx.member.id_member) + '_' + stamp + '.json', json, MimeType.PLAIN_TEXT);
+    return { submitted_at: record.submitted_at };
+  } catch (err) {
+    if (err && err.isUser) throw new Error(err.message);
+    console.error(err && err.stack || err);
+    throw new Error('保存中にエラーが発生しました。時間をおいて再度お試しください。');
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** Called from the page's month switcher. Returns the same payload doGet embeds. */
+function getPayload(token, ym) {
+  try {
+    return buildPayload_(loadContext_(token, ym));
+  } catch (err) {
+    if (err && err.isUser) throw new Error(err.message);
+    console.error(err && err.stack || err);
+    throw new Error('読み込み中にエラーが発生しました。時間をおいて再度お試しください。');
+  }
+}
+
+/** For <?!= include_('...') ?> in index.html. */
+function include_(name) {
+  return HtmlService.createHtmlOutputFromFile(name).getContent();
+}
+
+
+/* ---------------------------------------------------------------- context */
+
+function userError_(message) {
+  const err = new Error(message);
+  err.isUser = true;
+  return err;
+}
+
+function loadContext_(token, ym) {
+  if (!/^[A-Za-z0-9_-]{16,64}$/.test(String(token || ''))) {
+    throw userError_('URL が正しくありません。お送りしたメールのリンクから開いてください。');
+  }
+  const root = getRootFolder_();
+  const configIt = root.getFoldersByName('config');
+  const index = configIt.hasNext() ? readJson_(configIt.next(), INDEX_FILENAME) : null;
+  const member = index && (index.members || []).filter(function (m) { return m.token === token; })[0];
+  if (!member) {
+    throw userError_('URL が正しくないか、無効になっています。お送りしたメールのリンクから開いてください。');
+  }
+  const id = String(member.id_member);
+  const allMonths = index.months || [];  // newest first
+  const months = allMonths.filter(function (m) {
+    return (m.members || []).map(String).indexOf(id) >= 0;
+  });
+  if (months.length === 0) throw userError_('現在ご回答いただける調査はありません。');
+
+  const current = months.filter(function (m) { return m.ym === String(ym || ''); })[0] || months[0];
+  const monthFolder = getMonthFolder_(current.ym);
+  const spec = monthFolder && readJson_(monthFolder, SPEC_FILENAME);
+  const specMember = spec && (spec.members || []).filter(function (m) { return String(m.id_member) === id; })[0];
+  if (!specMember) throw userError_('この月の調査が見つかりません。');
+
+  return {
+    ym: current.ym,
+    // Only the newest published month takes answers, whoever's asking.
+    editable: current.ym === allMonths[0].ym,
+    months: months.map(function (m) { return { ym: m.ym, editable: m.ym === allMonths[0].ym }; }),
+    monthFolder: monthFolder,
+    spec: spec,
+    member: {
+      id_member: specMember.id_member, name: specMember.name, token: token,
+      unavailable: specMember.unavailable || [],
+    },
+    section: spec.sections[specMember.section],
+  };
+}
+
+/** Everything one doctor's page needs, and nothing about anyone else. */
+function buildPayload_(ctx) {
+  const spec = ctx.spec;
+  const section = ctx.section;
+  const inSection = {};
+  section.duties.forEach(function (d) { inSection[d] = true; });
+
+  const dutyLabels = {};
+  const dutyShort = {};
+  section.duties.forEach(function (d) {
+    dutyLabels[d] = spec.duty_labels[d];
+    dutyShort[d] = spec.duty_short[d];
+  });
+
+  return {
+    ym: ctx.ym,
+    token: ctx.member.token,
+    editable: ctx.editable,
+    months: ctx.months,
+    year: spec.year,
+    month: spec.month,
+    title: spec.title,
+    description: spec.description,
+    deadline: spec.deadline,
+    name: ctx.member.name,
+    duties: section.duties,
+    duty_labels: dutyLabels,
+    duty_short: dutyShort,
+    initial_unavailable: ctx.member.unavailable,
+    ask_designation: !!section.ask_designation,
+    ask_assign_twice: !!section.ask_assign_twice,
+    days: spec.days.map(function (day) {
+      return {
+        date: day.date,
+        wday: day.wday,
+        holiday: day.holiday,
+        holiday_wday: day.holiday_wday,
+        label: day.label,
+        duties: day.duties.filter(function (d) { return inSection[d]; }),
+      };
+    }),
+    previous: readPrevious_(ctx),
+  };
+}
+
+function readPrevious_(ctx) {
+  const it = ctx.monthFolder.getFoldersByName(RESPONSE_FOLDER_NAME);
+  if (!it.hasNext()) return null;
+  const prev = readJson_(it.next(), String(ctx.member.id_member) + '.json');
+  if (!prev) return null;
+  return {
+    submitted_at: prev.submitted_at,
+    availability: prev.availability || {},
+    overridden: prev.overridden || [],
+    designation: prev.designation,
+    assign_twice: prev.assign_twice,
+    request: prev.request || '',
+  };
+}
+
+
+/* ---------------------------------------------------------------- validation */
+
+function isCode_(v) {
+  return v === 0 || v === 1 || v === 2;
+}
+
+/** Re-checks everything the page already checks: the page is not trusted. */
+function validateAnswer_(ctx, answer) {
+  if (!answer || typeof answer !== 'object') throw userError_('回答の形式が正しくありません。');
+  const section = ctx.section;
+  const inSection = {};
+  section.duties.forEach(function (d) { inSection[d] = true; });
+
+  const availIn = answer.availability || {};
+  const availability = {};
+  const missing = [];
+  ctx.spec.days.forEach(function (day) {
+    day.duties.forEach(function (duty) {
+      if (!inSection[duty]) return;
+      const key = day.date + '_' + duty;
+      if (isCode_(availIn[key])) availability[key] = availIn[key];
+      else missing.push(day.label + ' ' + ctx.spec.duty_labels[duty]);
+    });
+  });
+  if (missing.length > 0) {
+    throw userError_('未入力の枠があります: ' + missing.slice(0, 5).join('、') + (missing.length > 5 ? ' ほか' : ''));
+  }
+
+  const overridden = (Array.isArray(answer.overridden) ? answer.overridden : [])
+    .filter(function (key) { return Object.prototype.hasOwnProperty.call(availability, key); });
+
+  let designation = null;
+  if (section.ask_designation) {
+    if (typeof answer.designation !== 'boolean') throw userError_('指定医の有無を選択してください。');
+    designation = answer.designation;
+  }
+  let assignTwice = null;
+  if (section.ask_assign_twice) {
+    if (typeof answer.assign_twice !== 'boolean') throw userError_('月2回ご担当の可否を選択してください。');
+    assignTwice = answer.assign_twice;
+  }
+
+  return {
+    availability: availability,
+    overridden: overridden,
+    designation: designation,
+    assign_twice: assignTwice,
+    request: String(answer.request || '').trim().slice(0, MAX_REQUEST_LENGTH),
+  };
+}
+
+
+/* ---------------------------------------------------------------- Drive */
+
+function getRootFolder_() {
+  const id = PropertiesService.getScriptProperties().getProperty(PROP_ROOT_FOLDER_ID);
+  if (id) return DriveApp.getFolderById(id);
+  const it = DriveApp.getRootFolder().getFoldersByName(ROOT_FOLDER_NAME);
+  if (!it.hasNext()) throw new Error('Folder "' + ROOT_FOLDER_NAME + '" not found in My Drive');
+  return it.next();
+}
+
+/** dutyshift/result/<yyyy>/<mm>, or null. The folder id is cached for 6 hours. */
+function getMonthFolder_(ym) {
+  const cache = CacheService.getScriptCache();
+  const key = 'month_folder_' + ym;
+  const cached = cache.get(key);
+  if (cached) {
+    try {
+      return DriveApp.getFolderById(cached);
+    } catch (err) {
+      cache.remove(key);
+    }
+  }
+  let folder = getRootFolder_();
+  const path = ['result', ym.slice(0, 4), ym.slice(4, 6)];
+  for (let i = 0; i < path.length; i++) {
+    const it = folder.getFoldersByName(path[i]);
+    if (!it.hasNext()) return null;
+    folder = it.next();
+  }
+  cache.put(key, folder.getId(), 21600);
+  return folder;
+}
+
+function getOrCreateFolder_(parent, name) {
+  const it = parent.getFoldersByName(name);
+  return it.hasNext() ? it.next() : parent.createFolder(name);
+}
+
+function readJson_(folder, name) {
+  const it = folder.getFilesByName(name);
+  if (!it.hasNext()) return null;
+  return JSON.parse(it.next().getBlob().getDataAsString('UTF-8'));
+}
+
+function writeFile_(folder, name, content) {
+  const it = folder.getFilesByName(name);
+  if (it.hasNext()) it.next().setContent(content);
+  else folder.createFile(name, content, MimeType.PLAIN_TEXT);
+}
+
+
+/* ---------------------------------------------------------------- HTML helpers */
+
+/** JSON safe to inline inside a <script> element. */
+function toScriptJson_(obj) {
+  return JSON.stringify(obj)
+    .replace(/</g, '\\u003c')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
+function escapeHtml_(s) {
+  return String(s).replace(/[&<>"']/g, function (c) {
+    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+  });
+}
+
+function errorPage_(err) {
+  const message = err && err.isUser ? err.message : 'エラーが発生しました。時間をおいて再度お試しください。';
+  if (!(err && err.isUser)) console.error(err && err.stack || err);
+  const html = '<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8">'
+    + '<style>body{font-family:-apple-system,BlinkMacSystemFont,"Hiragino Sans","Noto Sans JP",sans-serif;'
+    + 'color:#1f2937;background:#f5f6f8;margin:0;padding:48px 20px;}'
+    + '.box{max-width:480px;margin:0 auto;background:#fff;border-radius:12px;padding:28px;'
+    + 'box-shadow:0 1px 3px rgba(0,0,0,.08);line-height:1.7;}</style></head><body>'
+    + '<div class="box"><h1 style="font-size:18px;margin:0 0 12px;">当直希望調査</h1><p>'
+    + escapeHtml_(message) + '</p></div></body></html>';
+  return HtmlService.createHtmlOutput(html)
+    .setTitle('当直希望調査')
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1');
+}

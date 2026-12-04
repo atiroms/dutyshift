@@ -54,8 +54,8 @@ from PyQt5.QtCore import Qt, QDate, QThread, pyqtSignal
 from PyQt5.QtGui import QFontDatabase, QTextCursor
 from PyQt5.QtWidgets import (
     QAbstractItemView, QComboBox, QDateEdit, QDoubleSpinBox, QFrame, QGridLayout, QGroupBox,
-    QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QPushButton,
-    QSpinBox, QTabWidget, QTextEdit, QVBoxLayout, QWidget,
+    QButtonGroup, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
+    QPushButton, QRadioButton, QSpinBox, QTabWidget, QTextEdit, QVBoxLayout, QWidget,
 )
 
 from script.parameter import (
@@ -530,7 +530,16 @@ def build_form_panel(state):
     state.w_year.currentIndexChanged.connect(_refresh_calendars)
     state.w_month.currentIndexChanged.connect(_refresh_calendars)
 
-    button = QPushButton('Create form && draft email')
+    # Which survey to build (script/form.py::prepare_form's mode). "Collect" needs no matching
+    # switch -- it detects which one this month's Drive folder holds.
+    w_mode_webapp = QRadioButton('Web app (personal URLs)')
+    w_mode_form = QRadioButton('Google Form')
+    w_mode_webapp.setChecked(True)
+    group_mode = QButtonGroup(w_mode_webapp)
+    group_mode.addButton(w_mode_webapp)
+    group_mode.addButton(w_mode_form)
+
+    button = QPushButton('Create survey && draft email')
     status = _make_status_label()
     output = _make_output()
     state.l_button.append(button)
@@ -539,14 +548,23 @@ def build_form_panel(state):
         year_plan, month_plan = state.year_plan, state.month_plan
         l_holiday, l_date_ect_cancel = state.l_holiday, state.l_date_ect_cancel
         str_deadline = _format_deadline(w_deadline.date())
+        mode = 'webapp' if w_mode_webapp.isChecked() else 'form'
 
         def run():
             prepare_form(state.config, year_plan, month_plan, l_holiday, l_date_ect_cancel,
                          l_day_ect, day_em, l_week_em, dict_score_duty,
-                         dict_title_duty, dict_class_duty, str_deadline)
+                         dict_title_duty, dict_class_duty, str_deadline, mode=mode)
             _save_deadline(state.config, year_plan, month_plan, str_deadline)
         _run_async(state, output, run, status=status)
     button.clicked.connect(on_click)
+
+    label_mode = QLabel('Survey:')
+    label_mode.setStyleSheet('font-weight: bold;')
+    row_mode = QHBoxLayout()
+    row_mode.addWidget(label_mode)
+    row_mode.addWidget(w_mode_webapp)
+    row_mode.addWidget(w_mode_form)
+    row_mode.addStretch()
 
     label_deadline = QLabel('Response deadline:')
     label_deadline.setStyleSheet('font-weight: bold;')
@@ -560,7 +578,7 @@ def build_form_panel(state):
     row_calendar.addWidget(_labeled('ECT cancel', state.w_ect_cancel), 0, Qt.AlignTop)
     row_calendar.addStretch()
 
-    return _panel(row_deadline, row_calendar, _action_row(button, status), output)
+    return _panel(row_mode, row_deadline, row_calendar, _action_row(button, status), output)
 
 
 ###############################################################################
