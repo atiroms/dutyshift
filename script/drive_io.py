@@ -382,6 +382,12 @@ def _find_file_id(service_drive, id_folder, filename):
     return l_file[0]['id'] if l_file else None
 
 
+def find_file_id(service_drive, id_folder, filename):
+    """Id of the file named `filename` directly inside id_folder, or None -- silent, unlike
+    check_form_exists, for callers that only need to know whether something is there."""
+    return _find_file_id(service_drive, id_folder, filename)
+
+
 def _download_bytes(service_drive, id_file):
     request = service_drive.files().get_media(fileId=id_file)
     buf = io.BytesIO()
@@ -617,6 +623,33 @@ def read_json(service_drive, id_folder, filename, default=None):
 def write_json(service_drive, id_folder, filename, obj):
     buf = io.BytesIO(json.dumps(obj, indent=2, ensure_ascii=False).encode('utf-8'))
     return _upload_bytes(service_drive, id_folder, filename, buf, mimetype='application/json')
+
+
+def list_folder_files(service_drive, id_folder):
+    """Every non-folder, non-trashed file directly inside id_folder, as [{'id', 'name',
+    'modifiedTime'}, ...] (all pages). Used by script/webform.py to enumerate the per-doctor
+    response files the web app writes."""
+    l_file = []
+    page_token = None
+    while True:
+        resp = service_drive.files().list(
+            q=(
+                f"'{id_folder}' in parents "
+                "and mimeType != 'application/vnd.google-apps.folder' "
+                "and trashed = false"
+            ),
+            fields='nextPageToken, files(id, name, modifiedTime)',
+            pageSize=1000,
+            pageToken=page_token,
+        ).execute(num_retries=n_retry_api)
+        l_file.extend(resp.get('files', []))
+        page_token = resp.get('nextPageToken')
+        if not page_token:
+            return l_file
+
+
+def read_json_by_id(service_drive, id_file):
+    return json.loads(_download_bytes(service_drive, id_file).read().decode('utf-8'))
 
 
 def month_folder_path(year, month):

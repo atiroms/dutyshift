@@ -12,7 +12,10 @@ from script.parameter import (
     str_email_button_html, dict_duty_info, dict_jpnday,
     l_form_section, l_title_ask_designation, l_title_ask_assign_twice,
 )
-from script.drive_io import get_services, prep_drive_paths, write_csv, SCOPE_DRIVE_FORMS_GMAIL, n_retry_api
+from script.drive_io import (
+    get_services, prep_drive_paths, write_csv, find_file_id, SCOPE_DRIVE_FORMS_GMAIL, n_retry_api,
+)
+from script.webform import publish_webform, read_webform_spec, draft_personal_emails
 
 # Grid column choices, shared by every availability grid this module creates (weekly-pattern,
 # holiday, and per-date-override grids alike) -- matches what script/collect.py parses
@@ -20,9 +23,21 @@ from script.drive_io import get_services, prep_drive_paths, write_csv, SCOPE_DRI
 l_availability_choice = ['不可', '可', '希望']
 
 
+def form_filename(year_plan, month_plan):
+    """Drive file name of a month's Google Form, inside that month's folder."""
+    return 'form_' + str(year_plan) + str(month_plan).zfill(2)
+
+
 def prepare_form(config, year_plan, month_plan, l_holiday, l_date_ect_cancel, l_day_ect, day_em, l_week_em,
                  dict_score_duty, dict_title_duty, dict_class_duty,
-                 str_deadline=None):
+                 str_deadline=None, mode='webapp'):
+    """Build this month's availability survey and draft the announcement email(s).
+
+    mode='webapp': publish webform.json for the Apps Script web app (script/webform.py) and draft
+    one personal email per doctor carrying their own URL. mode='form': create a Google Form and
+    draft one Bcc'd email to every active doctor (the original flow)."""
+    if mode not in ('webapp', 'form'):
+        raise ValueError("mode must be 'webapp' or 'form', got " + repr(mode))
     dict_duty = duty_order(dict_duty_info)
     dict_duty_jpn = duty_jpn_labels(dict_duty_info)
 
@@ -77,7 +92,7 @@ def prepare_form(config, year_plan, month_plan, l_holiday, l_date_ect_cancel, l_
     # only be attached to a choice question's option (there's no unconditional per-section
     # default), so this happens in two passes: create every item first, then wire up navigation
     # once the real item ids exist.
-    print('[2/3] Creating Google Form...')
+    print('[2/3] ' + ('Publishing web-app survey...' if mode == 'webapp' else 'Creating Google Form...'))
     id_config = dp.id_config
 
     # Ensure this month's config/member tab exists (best-effort, copying forward the nearest
@@ -98,9 +113,71 @@ def prepare_form(config, year_plan, month_plan, l_holiday, l_date_ect_cancel, l_
     # read failure should abort form creation rather than silently produce an unusable form.
     d_member = read_member(services.drive, services.sheets, id_config, year_plan, month_plan)
 
+    if mode == 'webapp':
+        if find_file_id(services.drive, dp.id_month, form_filename(year_plan, month_plan)):
+            print('[WARNING] A Google Form for this month also exists -- delete it, or "Collect" will refuse to guess which survey to read.')
+        url_webapp = load_drive_config(services.drive, id_config).get('url_webapp')
+        if not url_webapp:
+            raise KeyError(
+                "dutyshift/config/config.json has no 'url_webapp' -- deploy the web app in gas/ "
+                "(see gas/README.md) and put its /exec URL there.")
+        _, d_link = publish_webform(services, dp, url_webapp, year_plan, month_plan,
+                                    d_cal, d_cal_duty, d_member, str_deadline)
+    else:
+        if read_webform_spec(services.drive, dp.id_month) is not None:
+            print('[WARNING] This month also has a web-app survey (webform.json) -- delete it, or "Collect" will refuse to guess which survey to read.')
+        str_responder_uri = _create_google_form(services, dp, year_plan, month_plan, d_cal_duty, d_member, dict_title_duty)
+
+    ###############################################################################
+    # Draft (never send) a notification email to active doctors. Best-effort and isolated from
+    # everything above -- a Gmail error here (e.g. an insufficient-scope error) must not turn an
+    # otherwise-successful form creation into a reported failure.
+    ###############################################################################
+    print('[3/3] Drafting notification email...')
+    try:
+        if not str_deadline:
+            print('No response deadline set -- skipping notification email draft.')
+        elif mode == 'webapp':
+            id_template = dp.cache.get_or_create(services.drive, 'dutyshift/template')
+            draft_personal_emails(services, id_template, 'announce', d_link, str_deadline)
+        else:
+            # Reuse the roster read above (used to build the name dropdown) -- nothing between
+            # there and here can have changed it.
+            d_member_active = d_member.loc[d_member['active'] == True, :]
+            l_email_active = [email for email in d_member_active['email'].tolist()
+                              if isinstance(email, str) and email.strip()]
+            n_missing_email = len(d_member_active) - len(l_email_active)
+            if n_missing_email > 0:
+                print('[WARNING]', n_missing_email, 'active doctor(s) have no email on file -- excluded from the draft.')
+
+            if len(l_email_active) == 0:
+                print('No active doctors with an email on file -- skipping notification email draft.')
+            else:
+                id_template = dp.cache.get_or_create(services.drive, 'dutyshift/template')
+                dict_email = load_email_template(services.drive, id_template, 'announce')
+                str_button = str_email_button_html.format(url=str_responder_uri, label=dict_email['button_label'])
+                str_body = dict_email['body'].format(button=str_button, deadline=str_deadline)
+                message = MIMEText(str_body, 'html')
+                message['bcc'] = ', '.join(l_email_active)
+                message['subject'] = dict_email['subject'].format(deadline=str_deadline)
+                str_raw = base64.urlsafe_b64encode(message.as_bytes()).decode()
+                services.gmail.users().drafts().create(userId='me', body={'message': {'raw': str_raw}}).execute()
+                print('Drafted notification email to', len(l_email_active), 'active doctor(s) (not sent).')
+    except Exception:
+        print('[WARNING] Could not draft the notification email:')
+        print(traceback.format_exc())
+
+    print('Done')
+    return d_cal, d_date_duty, s_cnt_duty, s_cnt_class_duty, d_cal_duty, d_form
+
+
+def _create_google_form(services, dp, year_plan, month_plan, d_cal_duty, d_member, dict_title_duty):
+    """Create, build and publish this month's Google Form (mode='form' of prepare_form). Returns
+    its responder URL."""
+    id_config = dp.id_config
     str_title = f"{year_plan}年{month_plan}月当直希望調査"
     str_description = 'なるべく「不可」を少なくしていただくようにお願いします'
-    str_documenttitle = 'form_' + str(year_plan) + str(month_plan).zfill(2)
+    str_documenttitle = form_filename(year_plan, month_plan)
 
     # The form is *copied* from a template form on Drive (dutyshift/config/config.json's
     # id_template_form) instead of being created by forms.create, purely to inherit one setting
@@ -244,42 +321,4 @@ def prepare_form(config, year_plan, month_plan, l_holiday, l_date_ect_cancel, l_
     # Print responding URL
     str_responder_uri = services.forms.forms().get(formId=id_form).execute(num_retries=n_retry_api).get('responderUri')
     print('Form URL:', str_responder_uri)
-
-    ###############################################################################
-    # Draft (never send) a notification email to active doctors. Best-effort and isolated from
-    # everything above -- a Gmail error here (e.g. an insufficient-scope error) must not turn an
-    # otherwise-successful form creation into a reported failure.
-    ###############################################################################
-    print('[3/3] Drafting notification email...')
-    try:
-        if not str_deadline:
-            print('No response deadline set -- skipping notification email draft.')
-        else:
-            # Reuse the roster read above (used to build the name dropdown) -- nothing between
-            # there and here can have changed it.
-            d_member_active = d_member.loc[d_member['active'] == True, :]
-            l_email_active = [email for email in d_member_active['email'].tolist()
-                              if isinstance(email, str) and email.strip()]
-            n_missing_email = len(d_member_active) - len(l_email_active)
-            if n_missing_email > 0:
-                print('[WARNING]', n_missing_email, 'active doctor(s) have no email on file -- excluded from the draft.')
-
-            if len(l_email_active) == 0:
-                print('No active doctors with an email on file -- skipping notification email draft.')
-            else:
-                id_template = dp.cache.get_or_create(services.drive, 'dutyshift/template')
-                dict_email = load_email_template(services.drive, id_template, 'announce')
-                str_button = str_email_button_html.format(url=str_responder_uri, label=dict_email['button_label'])
-                str_body = dict_email['body'].format(button=str_button, deadline=str_deadline)
-                message = MIMEText(str_body, 'html')
-                message['bcc'] = ', '.join(l_email_active)
-                message['subject'] = dict_email['subject'].format(deadline=str_deadline)
-                str_raw = base64.urlsafe_b64encode(message.as_bytes()).decode()
-                services.gmail.users().drafts().create(userId='me', body={'message': {'raw': str_raw}}).execute()
-                print('Drafted notification email to', len(l_email_active), 'active doctor(s) (not sent).')
-    except Exception:
-        print('[WARNING] Could not draft the notification email:')
-        print(traceback.format_exc())
-
-    print('Done')
-    return d_cal, d_date_duty, s_cnt_duty, s_cnt_class_duty, d_cal_duty, d_form
+    return str_responder_uri

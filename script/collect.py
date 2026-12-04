@@ -3,12 +3,16 @@ import base64, traceback
 from email.mime.text import MIMEText
 import numpy as np, pandas as pd
 import datetime
-from script.helper import read_form_response, read_member, load_email_template, duty_jpn_labels
+from script.helper import read_form_response, read_member, load_email_template, load_drive_config, duty_jpn_labels
 from script.check import check_availability_duty, check_availability_member
 from script.parameter import str_email_button_html, dict_duty_info
 from script.drive_io import (
-    get_services, prep_drive_paths, read_csv, write_csv, check_form_exists, SCOPE_DRIVE_FORMS_GMAIL,
-    n_retry_api,
+    get_services, prep_drive_paths, read_csv, write_csv, check_form_exists, find_file_id,
+    SCOPE_DRIVE_FORMS_GMAIL, n_retry_api,
+)
+from script.form import form_filename
+from script.webform import (
+    read_webform_spec, read_webform_responses, read_webform_tokens, draft_personal_emails, member_url, norm_id_member,
 )
 
 # Form-answer text -> availability code, shared by both places below that turn a raw response
@@ -17,102 +21,41 @@ from script.drive_io import (
 _DICT_AVAILABILITY_CODE = {'不可': 0, '可': 1, '希望': 2}
 
 def collect_availability(config, year_plan, month_plan, dict_jpnday, str_deadline=None):
-    dict_duty_jpn = duty_jpn_labels(dict_duty_info)
-
-    print('[1/3] Reading form responses...')
+    print('[1/3] Reading survey responses...')
     services = get_services(config, SCOPE_DRIVE_FORMS_GMAIL)
     dp = prep_drive_paths(config, services, year_plan, month_plan, prefix_dir='clct')
-
-    # Read data
-    # Matches the "dutyshift/result/<year>/<month>/form_<yyyymm>" convention prepare_form
-    # creates the form under.
-    path_form = '/dutyshift/result/' + str(year_plan) + '/' + str(month_plan).zfill(2) + '/form_' + str(year_plan) + str(month_plan).zfill(2)
-    d_availability_src = read_form_response(services, path_form)
     id_config = dp.id_config
     d_member = read_member(services.drive, services.sheets, id_config, year_plan, month_plan)
+    d_cal_duty = read_csv(services.drive, dp.id_month, 'duty.csv')
+
+    # Which survey "Ask" ran this month: the web app leaves webform.json in the month folder, the
+    # Google Form mode a form_<yyyymm> form. Both at once is ambiguous -- refuse rather than guess.
+    # Matches the "dutyshift/result/<year>/<month>/form_<yyyymm>" convention prepare_form
+    # creates the form under.
+    path_form = '/dutyshift/result/' + str(year_plan) + '/' + str(month_plan).zfill(2) + '/' + form_filename(year_plan, month_plan)
+    spec_webform = read_webform_spec(services.drive, dp.id_month)
+    if spec_webform is not None and find_file_id(services.drive, dp.id_month, form_filename(year_plan, month_plan)):
+        raise RuntimeError(
+            'This month has both a web-app survey (webform.json) and a Google Form (' + form_filename(year_plan, month_plan)
+            + ') in its Drive folder -- trash the one not in use, then collect again.')
+
+    print('[2/3] Parsing availability...')
+    if spec_webform is not None:
+        print('Survey: web app')
+        d_availability_head, d_availability = read_webform_responses(services.drive, dp.id_month, d_cal_duty, d_member)
+    else:
+        print('Survey: Google Form')
+        d_availability_head, d_availability = _parse_form_responses(services, path_form, d_cal_duty, dict_jpnday)
+    dict_l_availability = dict.fromkeys(d_availability.columns)
+    d_availability_head['unixtime'] = d_availability_head['timestamp'].apply(lambda x: datetime.datetime.strptime(x, '%Y-%m-%dT%H:%M:%S.%fZ').timestamp())
 
     # Check missing members
-    l_member_ans = list(set(d_availability_src['お名前（敬称略）'].tolist()))
+    l_member_ans = list(set(d_availability_head['name_jpn_full'].tolist()))
     l_member_active = d_member.loc[d_member['active'] == True, 'name_jpn_full'].tolist()
     l_member_missing = [m for m in l_member_active if m not in l_member_ans]
     str_member_missing = ', '.join(l_member_missing)
     l_mail_missing = d_member[d_member['name_jpn_full'].isin(l_member_missing)]['email'].tolist()
     str_mail_missing = ', '.join(l_mail_missing)
-
-    # Format answer
-    print('[2/3] Parsing availability...')
-    d_cal_duty = read_csv(services.drive, dp.id_month, 'duty.csv')
-    l_col = d_availability_src.columns.tolist()
-
-    # Collect weekly pattern
-    dict_l_weekly = {}
-    for key_day, item_day in dict_jpnday.items():
-        for key_duty, item_duty in dict_duty_jpn.items():
-            col_dayduty = item_day + '　' + item_duty
-            l_col_dayduty = [idx_col for idx_col, col in enumerate(l_col) if ('[' + col_dayduty + ']') in col]
-            if len(l_col_dayduty) > 0:
-                s_availability = pd.Series(np.nan, index=d_availability_src.index)
-                for idx_col in l_col_dayduty:
-                    # combine_first keeps s_availability wherever this column's answer isn't one
-                    # of 不可/可/希望 (e.g. left blank), overwriting it only where recognized --
-                    # same as the old per-cell if/elif it replaces.
-                    s_availability = d_availability_src.iloc[:, idx_col].map(_DICT_AVAILABILITY_CODE).combine_first(s_availability)
-                dict_l_weekly[str(key_day) + '_' + key_duty] = s_availability.tolist()
-    d_weekly = pd.DataFrame(dict_l_weekly)
-
-    # Apply weekly pattern to list of date_duty
-    dict_l_availability = {}
-    for _, row in d_cal_duty.iterrows(): # Iterate over date_duty's
-        title_date_duty = row['title_date_duty']
-        date_duty = str(row['date']) + '_' + row['duty']
-        #l_col_date_duty = [idx_col for col in l_col if ('[' + title_date_duty + ']') in col]
-        l_col_date_duty = [idx_col for idx_col, col in enumerate(l_col) if ('[' + title_date_duty + ']') in col]
-        day = row['wday']
-        duty = row['duty']
-        holiday_wday = row['holiday_wday']
-        # Apply weekly pattern
-        if not holiday_wday:
-            s_availability = d_weekly[str(day) + '_' + duty]
-        else:
-            s_availability = pd.Series(np.nan, index=d_availability_src.index)
-        # Apply irregular pattern (an explicit per-date override wins over the weekly pattern
-        # wherever it's answered -- see the combine_first comment above)
-        for idx_col in l_col_date_duty: # Iterate over columns of specific date_duty in columns of d_availability_src
-            s_availability = d_availability_src.iloc[:, idx_col].map(_DICT_AVAILABILITY_CODE).combine_first(s_availability)
-        dict_l_availability[date_duty] = s_availability.tolist()
-
-    d_availability = pd.DataFrame(dict_l_availability)
-
-    d_availability_head = d_availability_src[['お名前（敬称略）', 'Timestamp']].copy()
-    d_availability_head.columns = ['name_jpn_full', 'timestamp']
-    d_availability_head['unixtime'] = d_availability_head['timestamp'].apply(lambda x: datetime.datetime.strptime(x, '%Y-%m-%dT%H:%M:%S.%fZ').timestamp())
-
-    # Designation
-    l_designation = [np.nan] * d_availability_src.shape[0]
-    for idx_col in [idx_col for idx_col, col in enumerate(l_col) if '指定医' in col]:
-        l_designation_src = d_availability_src.iloc[:, idx_col].tolist()
-        for idx, designation_src in enumerate(l_designation_src):
-            if designation_src == '指定医':
-                l_designation[idx] = True
-            elif designation_src == '非指定医':
-                l_designation[idx] = False
-    d_availability_head['designation'] = l_designation
-
-    # Two assignments per month
-    l_assign_twice = [np.nan] * d_availability_src.shape[0]
-    col = [col for col in l_col if '月2回' in col][0]
-    l_assign_twice_src = d_availability_src[col].tolist()
-    for idx, assign_twice_src in enumerate(l_assign_twice_src):
-        if assign_twice_src == '可':
-            l_assign_twice[idx] = True
-        elif assign_twice_src == '不可':
-            l_assign_twice[idx] = False
-    d_availability_head['assign_twice'] = l_assign_twice
-
-    # Request
-    col = [col for col in l_col if 'ご要望' in col][0]
-    l_request = d_availability_src[col].tolist()
-    d_availability_head['request'] = l_request
 
     # Concatenate
     d_availability = pd.concat([d_availability_head, d_availability], axis=1)
@@ -202,6 +145,25 @@ def collect_availability(config, year_plan, month_plan, dict_jpnday, str_deadlin
             print('No response deadline set -- skipping reminder email draft.')
         elif len(l_mail_missing) == 0:
             print('No missing responses -- skipping reminder email draft.')
+        elif spec_webform is not None:
+            # One draft per not-yet-answered doctor, each with their own permanent survey URL
+            # (tokens live in dutyshift/config/webform_index.json).
+            url_webapp = load_drive_config(services.drive, id_config).get('url_webapp')
+            # Only doctors this month's survey covers -- a token from an earlier month alone
+            # wouldn't show them this month.
+            set_id_month = {norm_id_member(m['id_member']) for m in spec_webform['members']}
+            dict_token = {id_member: token for id_member, token in read_webform_tokens(services.drive, id_config).items()
+                          if id_member in set_id_month}
+            d_missing = d_member.loc[d_member['name_jpn_full'].isin(l_member_missing), ['id_member', 'name_jpn_full', 'email']].copy()
+            d_missing['token'] = d_missing['id_member'].map(norm_id_member).map(dict_token)
+            l_name_no_url = d_missing.loc[d_missing['token'].isna(), 'name_jpn_full'].tolist()
+            if l_name_no_url:
+                print('[WARNING] No survey URL was issued to (re-run "Ask" to issue one):', ', '.join(l_name_no_url))
+            d_missing = d_missing.loc[~d_missing['token'].isna(), :]
+            d_missing['name'] = d_missing['name_jpn_full']
+            d_missing['url'] = [member_url(url_webapp, token) for token in d_missing['token']]
+            id_template = dp.cache.get_or_create(services.drive, 'dutyshift/template')
+            draft_personal_emails(services, id_template, 'reminder', d_missing, str_deadline)
         else:
             id_form = check_form_exists(services.drive, path_form)
             str_responder_uri = services.forms.forms().get(formId=id_form).execute(num_retries=n_retry_api).get('responderUri')
@@ -221,3 +183,84 @@ def collect_availability(config, year_plan, month_plan, dict_jpnday, str_deadlin
 
     print('Done')
     return str_member_missing, str_mail_missing, d_availability, d_info, d_member
+
+
+def _parse_form_responses(services, path_form, d_cal_duty, dict_jpnday):
+    """Google Form responses as (d_head, d_availability), row-aligned, one row per response:
+    d_head has name_jpn_full/timestamp/designation/assign_twice/request, d_availability one
+    0/1/2/NaN column per date_duty (weekly pattern applied, then per-date answers on top).
+    script/webform.py::read_webform_responses returns the same shape for the web app."""
+    dict_duty_jpn = duty_jpn_labels(dict_duty_info)
+    d_availability_src = read_form_response(services, path_form)
+    l_col = d_availability_src.columns.tolist()
+
+    # Collect weekly pattern
+    dict_l_weekly = {}
+    for key_day, item_day in dict_jpnday.items():
+        for key_duty, item_duty in dict_duty_jpn.items():
+            col_dayduty = item_day + '　' + item_duty
+            l_col_dayduty = [idx_col for idx_col, col in enumerate(l_col) if ('[' + col_dayduty + ']') in col]
+            if len(l_col_dayduty) > 0:
+                s_availability = pd.Series(np.nan, index=d_availability_src.index)
+                for idx_col in l_col_dayduty:
+                    # combine_first keeps s_availability wherever this column's answer isn't one
+                    # of 不可/可/希望 (e.g. left blank), overwriting it only where recognized --
+                    # same as the old per-cell if/elif it replaces.
+                    s_availability = d_availability_src.iloc[:, idx_col].map(_DICT_AVAILABILITY_CODE).combine_first(s_availability)
+                dict_l_weekly[str(key_day) + '_' + key_duty] = s_availability.tolist()
+    d_weekly = pd.DataFrame(dict_l_weekly)
+
+    # Apply weekly pattern to list of date_duty
+    dict_l_availability = {}
+    for _, row in d_cal_duty.iterrows(): # Iterate over date_duty's
+        title_date_duty = row['title_date_duty']
+        date_duty = str(row['date']) + '_' + row['duty']
+        #l_col_date_duty = [idx_col for col in l_col if ('[' + title_date_duty + ']') in col]
+        l_col_date_duty = [idx_col for idx_col, col in enumerate(l_col) if ('[' + title_date_duty + ']') in col]
+        day = row['wday']
+        duty = row['duty']
+        holiday_wday = row['holiday_wday']
+        # Apply weekly pattern
+        if not holiday_wday:
+            s_availability = d_weekly[str(day) + '_' + duty]
+        else:
+            s_availability = pd.Series(np.nan, index=d_availability_src.index)
+        # Apply irregular pattern (an explicit per-date override wins over the weekly pattern
+        # wherever it's answered -- see the combine_first comment above)
+        for idx_col in l_col_date_duty: # Iterate over columns of specific date_duty in columns of d_availability_src
+            s_availability = d_availability_src.iloc[:, idx_col].map(_DICT_AVAILABILITY_CODE).combine_first(s_availability)
+        dict_l_availability[date_duty] = s_availability.tolist()
+
+    d_availability = pd.DataFrame(dict_l_availability)
+
+    d_availability_head = d_availability_src[['お名前（敬称略）', 'Timestamp']].copy()
+    d_availability_head.columns = ['name_jpn_full', 'timestamp']
+
+    # Designation
+    l_designation = [np.nan] * d_availability_src.shape[0]
+    for idx_col in [idx_col for idx_col, col in enumerate(l_col) if '指定医' in col]:
+        l_designation_src = d_availability_src.iloc[:, idx_col].tolist()
+        for idx, designation_src in enumerate(l_designation_src):
+            if designation_src == '指定医':
+                l_designation[idx] = True
+            elif designation_src == '非指定医':
+                l_designation[idx] = False
+    d_availability_head['designation'] = l_designation
+
+    # Two assignments per month
+    l_assign_twice = [np.nan] * d_availability_src.shape[0]
+    col = [col for col in l_col if '月2回' in col][0]
+    l_assign_twice_src = d_availability_src[col].tolist()
+    for idx, assign_twice_src in enumerate(l_assign_twice_src):
+        if assign_twice_src == '可':
+            l_assign_twice[idx] = True
+        elif assign_twice_src == '不可':
+            l_assign_twice[idx] = False
+    d_availability_head['assign_twice'] = l_assign_twice
+
+    # Request
+    col = [col for col in l_col if 'ご要望' in col][0]
+    l_request = d_availability_src[col].tolist()
+    d_availability_head['request'] = l_request
+
+    return d_availability_head, d_availability
