@@ -11,7 +11,7 @@
   var state = null;    // the doctor's answer being edited
   var initial = {};    // "<date>_<duty>" -> 0/1: the starting value from the registered weekly schedule
   var dayByDate = {};
-  var brush = 1;       // value the next tap paints (kept across months)
+  var NEXT = { 1: 0, 0: 2, 2: 1 };  // each tap: ○ -> × -> ◎ -> ○ ...
   var sending = false;
 
   function isCode(v) { return v === 0 || v === 1 || v === 2; }
@@ -216,16 +216,20 @@
     renderSummary();
   }
 
-  function setAvail(key) {
-    if (state.avail[key] === brush) return false;
-    state.avail[key] = brush;
+  function nextValue(v) { return isCode(v) ? NEXT[v] : 1; }
+
+  function setAvail(key, v) {
+    if (state.avail[key] === v) return false;
+    state.avail[key] = v;
     return true;
   }
 
+  /** Tapping a date steps the whole day: every slot gets the value after its first slot's. */
   function paintDay(day) {
-    if (!P.editable) return;
+    if (!P.editable || day.duties.length === 0) return;
+    var v = nextValue(state.avail[day.date + '_' + day.duties[0]]);
     var changed = false;
-    day.duties.forEach(function (duty) { changed = setAvail(day.date + '_' + duty) || changed; });
+    day.duties.forEach(function (duty) { changed = setAvail(day.date + '_' + duty, v) || changed; });
     if (changed) { markDirty(); renderCalendar(); }
   }
 
@@ -279,43 +283,46 @@
 
   /* ================================================================ painting input */
 
-  // Tap paints one cell. With a mouse, press-and-drag paints every cell the pointer crosses.
-  var dragging = false;
+  // Each tap steps one cell ○ -> × -> ◎ -> ○. With a mouse, press-and-drag steps the first
+  // cell and gives every other cell the pointer crosses that same value.
+  var dragValue = null;   // non-null while a mouse drag is in progress
 
-  function handlePaintTarget(target) {
-    if (!P.editable) return;
+  function keyOf(target) {
     var cell = target && target.closest ? target.closest('[data-key]') : null;
-    if (!cell) return;
-    if (setAvail(cell.getAttribute('data-key'))) { markDirty(); renderCalendar(); }
+    return cell ? cell.getAttribute('data-key') : null;
+  }
+
+  function stepCell(key) {
+    var v = nextValue(state.avail[key]);
+    setAvail(key, v);
+    markDirty();
+    renderCalendar();
+    return v;
   }
 
   function bindPainting(container) {
     container.addEventListener('click', function (e) {
-      if (e.detail === 0 || !dragging) handlePaintTarget(e.target); // keyboard or touch
+      if (!P.editable || (e.detail !== 0 && dragValue !== null)) return; // handled by the drag
+      var key = keyOf(e.target);
+      if (key) stepCell(key); // touch, keyboard
     });
     container.addEventListener('pointerdown', function (e) {
       if (!P.editable || e.pointerType !== 'mouse' || e.button !== 0) return;
-      if (!e.target.closest('[data-key]')) return;
-      dragging = true;
+      var key = keyOf(e.target);
+      if (!key) return;
       e.preventDefault();
-      handlePaintTarget(e.target);
+      dragValue = stepCell(key);
     });
     container.addEventListener('pointerover', function (e) {
-      if (dragging) handlePaintTarget(e.target);
+      if (dragValue === null) return;
+      var key = keyOf(e.target);
+      if (key && setAvail(key, dragValue)) { markDirty(); renderCalendar(); }
     });
   }
   window.addEventListener('pointerup', function () {
-    // Let the click that follows this pointerup see dragging === true and skip itself.
-    setTimeout(function () { dragging = false; }, 0);
+    // Let the click that follows this pointerup see the drag and skip itself.
+    setTimeout(function () { dragValue = null; }, 0);
   });
-
-  function renderBrush() {
-    each($('brush').querySelectorAll('button'), function (btn) {
-      var v = Number(btn.getAttribute('data-v'));
-      btn.setAttribute('aria-checked', String(brush === v));
-      btn.onclick = function () { brush = v; renderBrush(); };
-    });
-  }
 
   /* ================================================================ toast / modal */
 
@@ -406,7 +413,6 @@
 
   /* ================================================================ start */
 
-  renderBrush();
   bindPainting($('calendar'));
   $('request').addEventListener('input', function () { if (P.editable) markDirty(); });
   $('btn-reset').onclick = onReset;
