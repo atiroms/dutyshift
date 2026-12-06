@@ -40,7 +40,7 @@
 
     <section class="card" id="sec-calendar">
       <div class="card-head"><span class="step">1</span><h2>カレンダー</h2></div>
-      <p class="hint hint-edit">登録されている週間スケジュールをもとに、<strong>可（○）・不可（×）</strong>を入れてあります。今月のご予定に合わせて修正し、<strong>当直を希望する日は◎</strong>にしてください。不定期のご予定がある日は×にしてください。下の値を選んでから枠を押すと、その値に変わります。日付を押すと、その日をまとめて変更できます。</p>
+      <p class="hint hint-edit">登録されている週間スケジュールをもとに、<strong>可（○）・不可（×）</strong>を入れてあります。今月のご予定に合わせて修正し、<strong>当直を希望する日は◎</strong>にしてください。不定期のご予定がある日は×にしてください。枠を押すたびに <strong>○ → × → ◎ → ○</strong> の順に変わります。日付を押すと、その日の枠をまとめて変更できます。</p>
       <div class="legend" id="legend"></div>
       <div class="cal" id="calendar"></div>
       <div class="cal-foot">
@@ -59,10 +59,9 @@
 
   <div class="dock">
     <div class="dock-inner">
-      <div class="brush" role="radiogroup" aria-label="塗る値" id="brush">
-        <button type="button" role="radio" class="v0" data-v="0"><span class="mk">×</span>不可</button>
-        <button type="button" role="radio" class="v1" data-v="1"><span class="mk">○</span>可</button>
-        <button type="button" role="radio" class="v2" data-v="2"><span class="mk">◎</span>希望</button>
+      <div class="cycle" aria-hidden="true">
+        <span class="cycle-label">押すたびに</span>
+        <span class="mark v1">○</span><span class="arrow">→</span><span class="mark v0">×</span><span class="arrow">→</span><span class="mark v2">◎</span>
       </div>
       <div class="dock-right">
         <span class="remaining" id="remaining"></span>
