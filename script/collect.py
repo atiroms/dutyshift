@@ -13,6 +13,7 @@ from script.drive_io import (
 from script.form import form_filename
 from script.webform import (
     read_webform_spec, read_webform_responses, read_webform_tokens, draft_personal_emails, member_url, norm_id_member,
+    set_webform_closed,
 )
 
 # Form-answer text -> availability code, shared by both places below that turn a raw response
@@ -20,7 +21,25 @@ from script.webform import (
 # choices -- see script/form.py::l_availability_choice).
 _DICT_AVAILABILITY_CODE = {'不可': 0, '可': 1, '希望': 2}
 
-def collect_availability(config, year_plan, month_plan, dict_jpnday, str_deadline=None):
+def _set_survey_closed(services, id_config, year_plan, month_plan, spec_webform, path_form, close):
+    """Close (or reopen) this month's survey, whichever kind "Ask" made."""
+    if spec_webform is not None:
+        changed = set_webform_closed(services.drive, id_config, year_plan, month_plan, close)
+        state = 'closed' if close else 'open'
+        print('Survey ' + (('is now ' + state) if changed else ('was already ' + state)) + '.')
+        return
+    id_form = check_form_exists(services.drive, path_form)
+    services.forms.forms().setPublishSettings(formId=id_form, body={
+        "publishSettings": {"publishState": {"isPublished": True, "isAcceptingResponses": not close}},
+        "updateMask": "publishState",
+    }).execute(num_retries=n_retry_api)
+    print('Google Form ' + ('closed to new responses.' if close else 'accepting responses.'))
+
+
+def collect_availability(config, year_plan, month_plan, dict_jpnday, str_deadline=None, close=False):
+    """close=True stops the survey taking answers before reading them, so what's collected is
+    final: a doctor can't change an answer afterwards and believe it counts. It also skips the
+    reminder draft (nobody can answer any more). close=False (re)opens it and drafts the reminder."""
     print('[1/3] Reading survey responses...')
     services = get_services(config, SCOPE_DRIVE_FORMS_GMAIL)
     dp = prep_drive_paths(config, services, year_plan, month_plan, prefix_dir='clct')
@@ -38,6 +57,8 @@ def collect_availability(config, year_plan, month_plan, dict_jpnday, str_deadlin
         raise RuntimeError(
             'This month has both a web-app survey (webform.json) and a Google Form (' + form_filename(year_plan, month_plan)
             + ') in its Drive folder -- trash the one not in use, then collect again.')
+
+    _set_survey_closed(services, id_config, year_plan, month_plan, spec_webform, path_form, close)
 
     print('[2/3] Parsing availability...')
     if spec_webform is not None:
@@ -141,7 +162,10 @@ def collect_availability(config, year_plan, month_plan, dict_jpnday, str_deadlin
     # here must not turn an otherwise-successful collection into a reported failure).
     ###############################################################################
     try:
-        if not str_deadline:
+        if close:
+            if len(l_member_missing) > 0:
+                print('Survey closed -- skipping reminder email draft (' + str(len(l_member_missing)) + ' not answered).')
+        elif not str_deadline:
             print('No response deadline set -- skipping reminder email draft.')
         elif len(l_mail_missing) == 0:
             print('No missing responses -- skipping reminder email draft.')

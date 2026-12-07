@@ -54,7 +54,7 @@ from PyQt5.QtCore import Qt, QDate, QThread, pyqtSignal
 from PyQt5.QtGui import QFontDatabase, QTextCursor
 from PyQt5.QtWidgets import (
     QAbstractItemView, QComboBox, QDateEdit, QDoubleSpinBox, QFrame, QGridLayout, QGroupBox,
-    QButtonGroup, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
+    QButtonGroup, QCheckBox, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
     QPushButton, QRadioButton, QSpinBox, QTabWidget, QTextEdit, QVBoxLayout, QWidget,
 )
 
@@ -585,6 +585,10 @@ def build_form_panel(state):
 # Collect Google form response (replaces the pre-GUI notebook's cell 2)
 ###############################################################################
 def build_collect_panel(state):
+    w_close = QCheckBox('Close the survey (no more answers or edits; skips the reminder email)')
+    w_close.setChecked(True)
+    w_close.setToolTip('Checked: what is collected is final. Unchecked: keeps (or reopens) the survey '
+                       'and drafts a reminder to doctors who have not answered.')
     button = QPushButton('Collect Availability')
     status = _make_status_label()
     output = _make_output()
@@ -592,6 +596,7 @@ def build_collect_panel(state):
 
     def on_click():
         year_plan, month_plan = state.year_plan, state.month_plan
+        close = w_close.isChecked()
 
         def run():
             # The response deadline set on the Ask tab is reused automatically here
@@ -600,11 +605,11 @@ def build_collect_panel(state):
             # when there is at least one not-yet-answered doctor, so this stays a no-op the rest
             # of the time.
             str_deadline = _load_deadline(state.config, year_plan, month_plan)
-            collect_availability(state.config, year_plan, month_plan, dict_jpnday, str_deadline)
+            collect_availability(state.config, year_plan, month_plan, dict_jpnday, str_deadline, close=close)
         _run_async(state, output, run, status=status)
     button.clicked.connect(on_click)
 
-    return _panel(_action_row(button, status), output)
+    return _panel(w_close, _action_row(button, status), output)
 
 
 ###############################################################################
