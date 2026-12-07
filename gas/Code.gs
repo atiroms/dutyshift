@@ -7,7 +7,8 @@
  *
  *   config/webform_index.json     written by Python ("Ask", script/webform.py): every doctor's
  *                                 permanent token, and every published month with the doctors
- *                                 it covers. The newest month is open; earlier ones read-only.
+ *                                 it covers. The newest month is open until "Collect" closes it
+ *                                 (closed_at); earlier ones are read-only.
  *   result/<yyyy>/<mm>/webform.json
  *                                 written by Python: that month's dates/duties and sections,
  *                                 and each doctor's starting answer (the slots their weekly
@@ -107,6 +108,12 @@ function userError_(message) {
   return err;
 }
 
+/** Only the newest published month takes answers, whoever's asking -- and only until "Collect"
+ * closes it (script/webform.py::set_webform_closed). */
+function isOpen_(month, allMonths) {
+  return month.ym === allMonths[0].ym && !month.closed_at;
+}
+
 function loadContext_(token, ym) {
   if (!/^[A-Za-z0-9_-]{16,64}$/.test(String(token || ''))) {
     throw userError_('URL が正しくありません。お送りしたメールのリンクから開いてください。');
@@ -133,9 +140,8 @@ function loadContext_(token, ym) {
 
   return {
     ym: current.ym,
-    // Only the newest published month takes answers, whoever's asking.
-    editable: current.ym === allMonths[0].ym,
-    months: months.map(function (m) { return { ym: m.ym, editable: m.ym === allMonths[0].ym }; }),
+    editable: isOpen_(current, allMonths),
+    months: months.map(function (m) { return { ym: m.ym, editable: isOpen_(m, allMonths) }; }),
     monthFolder: monthFolder,
     spec: spec,
     member: {

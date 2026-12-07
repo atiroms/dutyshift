@@ -243,6 +243,9 @@ def update_webform_index(service_drive, id_config, spec):
         entry['name'] = member['name']
 
     ym = f"{spec['year']}{spec['month']:02d}"
+    # Re-running "Ask" for a month replaces its entry, which also reopens it if "Collect" closed it.
+    if any(m['ym'] == ym and m.get('closed_at') for m in index.get('months', [])):
+        print('[NOTE] This month had been closed by "Collect" -- it is open for answers again.')
     l_month = [m for m in index.get('months', []) if m['ym'] != ym]
     l_month.append({'ym': ym, 'title': spec['title'], 'deadline': spec['deadline'],
                     'members': [m['id_member'] for m in spec['members']]})
@@ -252,6 +255,27 @@ def update_webform_index(service_drive, id_config, spec):
                {'version': VERSION_WEBFORM, 'members': l_member, 'months': l_month})
     dict_token = {member['id_member']: dict_entry[member['id_member']]['token'] for member in spec['members']}
     return dict_token, n_new, l_month[0]['ym']
+
+
+def set_webform_closed(service_drive, id_config, year_plan, month_plan, closed):
+    """Close (closed=True) or reopen this month's web-app survey: a month entry in
+    webform_index.json with closed_at no longer takes answers (gas/Code.gs::isOpen_) -- its page
+    turns read-only, like an earlier month's. Only the newest published month is ever open, so
+    reopening an older one changes nothing on the page. Returns True if the state changed."""
+    ym = f'{year_plan}{month_plan:02d}'
+    index = read_json(service_drive, id_config, FILENAME_INDEX, default=None) or {}
+    entry = next((m for m in index.get('months', []) if m['ym'] == ym), None)
+    if entry is None:
+        print('[WARNING] ' + ym + ' is not registered in ' + FILENAME_INDEX + ' -- re-run "Ask" to publish it.')
+        return False
+    if bool(entry.get('closed_at')) == closed:
+        return False
+    if closed:
+        entry['closed_at'] = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    else:
+        entry.pop('closed_at', None)
+    write_json(service_drive, id_config, FILENAME_INDEX, index)
+    return True
 
 
 def publish_webform(services, dp, url_webapp, year_plan, month_plan, d_cal, d_cal_duty, d_member, str_deadline):

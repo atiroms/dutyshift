@@ -102,7 +102,10 @@ Form...`, ending `Done`):
    detects which survey the month folder holds (`webform.json` → the web app's
    `webform_response/<id_member>.json` files via `script/webform.py::read_webform_responses`;
    else the Google Form via `_parse_form_responses`; both present → error), both readers
-   returning the same shape — and drafts
+   returning the same shape. A "Close the survey" checkbox (checked by default, `close=True`)
+   first closes the survey — the web app's month gets `closed_at` in `webform_index.json`
+   (`script/webform.py::set_webform_closed`), the Google Form stops accepting responses — so
+   what's collected is final, and skips the reminder. Unchecked, it keeps/reopens the survey and drafts
    (never sends) a reminder email to not-yet-answered doctors (Google Form: one Bcc'd draft; web
    app: one personal draft each, with their own URL) (wording from
    `dutyshift/template/reminder.json`), reusing the deadline saved by "Ask" — no

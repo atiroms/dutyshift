@@ -5,7 +5,8 @@ Each doctor gets one personal URL and keeps using it every month. They pick a mo
 of the page and see that month's calendar already filled in from their weekly schedule (the
 `weekly` tab of `dutyshift/config/member`, kept by the admin; doctors never see it): slots it
 rules out start as 不可 (×), the rest as 可 (○). They correct it for that month's one-off plans,
-mark the days they'd like as 希望 (◎), and submit. Only the newest published month takes answers. Earlier months stay viewable, read-only.
+mark the days they'd like as 希望 (◎), and submit. Only the newest published month takes answers,
+and only until **Collect** closes it. Earlier months stay viewable, read-only.
 
 No server: Google hosts the script, and it talks to the Python side only through Drive files
 (see the header of `Code.gs` and `script/webform.py`).
@@ -67,9 +68,14 @@ from the editor as above.
 2. Doctors answer. Each submission overwrites `webform_response/<id_member>.json`. Every
    version is also kept in `webform_response/history/`. Doctors can reopen their link to
    check or change their answer.
-3. **Collect** detects the web-app survey by `webform.json`, reads the responses, and drafts a
-   personal reminder (`reminder` template, `{name}` available) to each doctor who hasn't
-   answered.
+3. **Collect** detects the web-app survey by `webform.json` and reads the responses. With
+   *Close the survey* checked (the default), it first closes the month (`closed_at` on its
+   entry in `webform_index.json`): the page turns read-only, like an earlier month's, so nobody
+   can change an answer after it was collected. No reminder is drafted then. To send a reminder
+   before the deadline, uncheck the box: Collect then keeps the month open (reopening it if it
+   was closed) and drafts a personal reminder (`reminder` template, `{name}` available) to each
+   doctor who hasn't answered. Re-running Ask for the month also reopens it. The Google Form
+   mode follows the same checkbox (the form stops or resumes accepting responses).
 
 To revoke a URL (e.g. a link was forwarded by mistake), delete that doctor's entry from
 `members` in `webform_index.json`, then re-run Ask. They get a new token, and so a new URL.
