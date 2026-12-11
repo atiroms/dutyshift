@@ -259,7 +259,7 @@ def create_gdrive_folder(service_drive, id_folder_parent, name_folder_child):
     return {'new': new, 'id_folder_child': id_folder_child}
 
 
-def check_gdrive_path(service_drive, path):
+def check_gdrive_path(service_drive, path, quiet=False):
     l_folder = path.split('/')
     l_folder = [folder for folder in l_folder if folder != '']
     root = service_drive.files().get(
@@ -276,7 +276,8 @@ def check_gdrive_path(service_drive, path):
             id_folder_parent = result['id_folder_child']
             l_id_folder.append(id_folder_parent)
         else:
-            print('Missing path', path)
+            if not quiet:
+                print('Missing path', path)
             exist = False
             break
 

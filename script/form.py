@@ -5,7 +5,7 @@ import pandas as pd
 from script.helper import (
     prep_calendar, build_weekly_pattern_rows,
     generate_request_update_name_choices, generate_request_update_section_nav,
-    ensure_member_sheet, read_member, load_drive_config, load_email_template,
+    member_sheet_name, read_member, load_drive_config, load_email_template,
     duty_order, duty_jpn_labels,
 )
 from script.parameter import (
@@ -13,7 +13,7 @@ from script.parameter import (
     l_form_section, l_title_ask_designation, l_title_ask_assign_twice,
 )
 from script.drive_io import (
-    get_services, prep_drive_paths, write_csv, find_file_id, SCOPE_DRIVE_FORMS_GMAIL, n_retry_api,
+    get_services, prep_drive_paths, write_csv, find_file_id, list_gsheet_tabs, SCOPE_DRIVE_FORMS_GMAIL, n_retry_api,
 )
 from script.webform import publish_webform, read_webform_spec, draft_personal_emails
 
@@ -95,17 +95,13 @@ def prepare_form(config, year_plan, month_plan, l_holiday, l_date_ect_cancel, l_
     print('[2/3] ' + ('Publishing web-app survey...' if mode == 'webapp' else 'Creating Google Form...'))
     id_config = dp.id_config
 
-    # Ensure this month's config/member tab exists (best-effort, copying forward the nearest
-    # prior tab if missing -- never raises, never overwrites an existing tab) *before* reading
-    # it below. This moved up from after form creation (where it ran back when the form's
-    # questions came from the template too, harmless there since that flow never read the roster
-    # until drafting the email) -- the name dropdown is built from scratch below and needs the
-    # roster to already exist at this point.
-    try:
-        ensure_member_sheet(services.drive, services.sheets, id_config, year_plan, month_plan)
-    except Exception:
-        print('[WARNING] Could not ensure this month\'s member tab exists:')
-        print(traceback.format_exc())
+    # This month's config/member tab must already exist: the "名簿" tab (script/roster.py::
+    # prepare_roster) creates it from the previous month and checks it, so new or departing
+    # doctors can be fixed *before* the survey decides who gets asked. Ask no longer copies it
+    # forward itself -- that left no moment to edit the roster before it was used.
+    name_tab = member_sheet_name(year_plan, month_plan)
+    if name_tab not in list_gsheet_tabs(services.sheets, services.drive, id_config, 'member'):
+        raise RuntimeError('名簿に ' + name_tab + ' タブがありません。先に「名簿」タブで名簿を用意してください。')
 
     # config/member is required, not best-effort, here: back when the form's questions came from
     # the template there was fallback content for the name dropdown, and now there is none --
