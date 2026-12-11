@@ -5,6 +5,7 @@ import numpy as np
 import pandas as pd, datetime as dt
 from script.helper import read_member, load_drive_config, load_email_template, duty_time_table
 from script.parameter import str_email_button_html, dict_duty_info
+from script.progress import mark_progress
 from script.drive_io import (
     get_services, prep_drive_paths, read_csv, read_member_matrix_csv, ensure_gsheet_tab, next_gsheet_tab_name,
     get_file_web_link,
@@ -182,6 +183,7 @@ def create_assignment_sheet(config, year_plan, month_plan):
         services.sheets, services.drive, dp.id_month, filename, 'score', values_score,
         build_requests=_build_score_requests, overwrite=True)
     print(filename + " tab 'score' " + ('overwritten' if result_score == 'tab_overwritten' else 'written') + '.')
+    mark_progress(services.drive, dp.id_month, 'sheet')
     print('Done')
 
 
@@ -246,6 +248,7 @@ def draft_dropin_notification(config, year_plan, month_plan, str_deadline):
     str_raw = base64.urlsafe_b64encode(message.as_bytes()).decode()
     services.gmail.users().drafts().create(userId='me', body={'message': {'raw': str_raw}}).execute()
     print('Drafted drop-in notification email to', len(l_email_active), 'active doctor(s) (not sent).')
+    mark_progress(services.drive, dp.id_month, 'dropin')
     print('Done')
 
 
@@ -290,6 +293,7 @@ def draft_fixed_notification(config, year_plan, month_plan):
     services.gmail.users().drafts().create(userId='me', body={'message': {'raw': str_raw}}).execute()
     print('Drafted fixed notification email to', len(l_email_all), 'recipient(s) (',
          len(l_email_active), 'active doctor(s) +', len(l_email_extra), 'extra) (not sent).')
+    mark_progress(services.drive, dp.id_month, 'fixed')
     print('Done')
 
 
@@ -365,6 +369,7 @@ def update_calendar(config, year_plan, month_plan, num_retries=5):
         print('Duty not added ', l_date_duty_add)
     if len(l_date_duty_delete) + len(l_date_duty_change) + len(l_date_duty_add) == 0:
         print('Confirmed update')
+    mark_progress(services.drive, dp.id_month, 'calendar')
     print('Done')
 
 
@@ -502,3 +507,31 @@ def list_duty(service_calendar, id_calendar, year, month, d_member, num_retries=
         d_assign_calendar = pd.DataFrame(columns=['date_duty', 'year', 'month', 'date', 'duty', 'id_member', 'name_jpn', 'id_event'])
 
     return d_assign_calendar
+
+
+def preview_calendar(config, year_plan, month_plan, num_retries=5):
+    """Read-only: what update_calendar would change right now. Returns {'n_event': events of
+    this month already on the calendar (0 = never published), 'changes': [{'date', 'duty',
+    'date_duty', 'before', 'after'}, ...] (names; '' = nobody)} in date order."""
+    services = get_services(config, SCOPE_DRIVE_CALENDAR)
+    dp = prep_drive_paths(config, services, year_plan, month_plan, prefix_dir='', make_data_dir=False)
+    id_calendar = load_drive_config(services.drive, dp.id_config)['id_calendar']
+    d_member = read_csv(services.drive, dp.id_month, 'member.csv')
+    d_assign_calendar = list_duty(services.calendar, id_calendar, year_plan, month_plan, d_member, num_retries)
+    d_assign_date_duty = read_csv(services.drive, dp.id_month, 'assign_date_duty.csv')
+    l_delete, l_change, l_add = compare_event(d_assign_date_duty, d_assign_calendar)
+
+    dict_name = {int(i): n for i, n in zip(d_member['id_member'], d_member['name_jpn'])}
+
+    def name_of(id_member):
+        return '' if id_member is None or pd.isna(id_member) else dict_name.get(int(id_member), str(int(id_member)))
+
+    dict_calendar = dict(zip(d_assign_calendar['date_duty'], d_assign_calendar['id_member'])) if len(d_assign_calendar) else {}
+    dict_target = dict(zip(d_assign_date_duty['date_duty'], d_assign_date_duty['id_member']))
+    l_change_all = []
+    for date_duty in l_delete + l_change + l_add:
+        date, duty = date_duty.split('_', 1)
+        l_change_all.append({'date': int(date), 'duty': duty, 'date_duty': date_duty,
+                             'before': name_of(dict_calendar.get(date_duty)), 'after': name_of(dict_target.get(date_duty))})
+    l_change_all.sort(key=lambda c: (c['date'], c['duty']))
+    return {'n_event': len(d_assign_calendar), 'changes': l_change_all}

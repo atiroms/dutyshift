@@ -6,7 +6,7 @@ of the page and see that month's calendar already filled in from their weekly sc
 `weekly` tab of `dutyshift/config/member`, kept by the admin; doctors never see it): slots it
 rules out start as 不可 (×), the rest as 可 (○). They correct it for that month's one-off plans,
 mark the days they'd like as 希望 (◎), and submit. Only the newest published month takes answers,
-and only until **Collect** closes it. Earlier months stay viewable, read-only.
+and only until the 回答状況 tab closes it. Earlier months stay viewable, read-only.
 
 No server: Google hosts the script, and it talks to the Python side only through Drive files
 (see the header of `Code.gs` and `script/webform.py`).
@@ -68,14 +68,13 @@ from the editor as above.
 2. Doctors answer. Each submission overwrites `webform_response/<id_member>.json`. Every
    version is also kept in `webform_response/history/`. Doctors can reopen their link to
    check or change their answer.
-3. **Collect** detects the web-app survey by `webform.json` and reads the responses. With
-   *Close the survey* checked (the default), it first closes the month (`closed_at` on its
-   entry in `webform_index.json`): the page turns read-only, like an earlier month's, so nobody
-   can change an answer after it was collected. No reminder is drafted then. To send a reminder
-   before the deadline, uncheck the box: Collect then keeps the month open (reopening it if it
-   was closed) and drafts a personal reminder (`reminder` template, `{name}` available) to each
-   doctor who hasn't answered. Re-running Ask for the month also reopens it. The Google Form
-   mode follows the same checkbox (the form stops or resumes accepting responses).
+3. The **回答状況** (Collect) tab shows who has answered, without changing anything. *リマインダーを下書き*
+   drafts a personal reminder (`reminder` template, `{name}` available) to each doctor who hasn't
+   answered. *締め切って取り込む* first closes the month (`closed_at` on its entry in
+   `webform_index.json`), then reads the responses. Once closed, the page turns read-only, like an
+   earlier month's, so nobody can change an answer after it was collected. *受付を再開* reopens it
+   (e.g. for a late answer; collect again afterwards). Re-running Ask for the month also reopens
+   it. The Google Form mode works the same way (the form stops or resumes accepting responses).
 
 To revoke a URL (e.g. a link was forwarded by mistake), delete that doctor's entry from
 `members` in `webform_index.json`, then re-run Ask. They get a new token, and so a new URL.
