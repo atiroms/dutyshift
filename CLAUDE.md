@@ -62,14 +62,38 @@ deliberately, don't let installs silently drift. Core libraries actually importe
 
 `main.py` is the entry point: `python main.py` opens the `PyQt5` window directly (`script/gui.py::AppState` + `build_app(state)`), no notebook/kernel involved.
 
-`build_app` (`script/gui.py`) combines every stage into one window — just Year/Month dropdowns
-pinned on top (the only inputs every stage shares), one `Tab` below per stage. No tab wraps its
-content in a titled `QGroupBox` any more (the Tab already names the stage); each is a plain
-`_panel()` holding its inputs, a "Run" button paired with a Running/Done/Failed status pill
-(`_make_status_label()` / `_run_async(..., status=...)`), and its live output log — the pipeline
-functions themselves print their own stage-by-stage progress (e.g. `[2/4] Creating Google
-Form...`, ending `Done`):
-1. **Ask** — `script/form.py::prepare_form`, creates the availability Google Form
+`build_app` (`script/gui.py`) combines every stage into one window, all labels in Japanese. On
+top: the target month (defaults to next month, the one being prepared) and a **progress panel**
+(`script/progress.py::month_status`) — each stage of that month done / to do now / not yet, what
+to do next, and warnings (e.g. a roster change not yet on the sheet or calendar); clicking a
+stage opens its tab. It refreshes on start-up, on a month change and after every action. Below,
+one tab per stage, each a plain `_panel()` with its buttons, a 実行中/完了/失敗 status pill and its
+live output log. Every action that reaches outside the app (publishing the survey, closing it,
+publishing to the calendar, applying swaps, re-optimizing after the provisional roster went out)
+asks for confirmation first (`_confirm`):
+1. **名簿** — `script/roster.py::prepare_roster`: creates the month's `config/member` tab from the
+   nearest prior month if missing (`script/helper.py::ensure_member_sheet`, never overwrites),
+   then checks it: who the survey will ask and in which section, weekly-schedule rows, emails.
+   The roster is edited on Drive between checks. **Ask requires this tab to exist** — it no
+   longer copies the roster forward itself, which used to leave no moment to fix it first.
+2. **調査 (Ask)** — `script/form.py::prepare_form`, builds the availability survey in one of two
+   modes picked by a radio toggle on the tab (`mode='webapp'`, the default, or
+   `mode='form'`). **Web app**: writes `dutyshift/result/<year>/<month>/webform.json` (dates,
+   duties, which section each doctor answers, and each doctor's starting answer — slots their
+   admin-kept weekly schedule, the `weekly` tab of `config/member`, rules out start as 不可,
+   everything else 可; doctors only correct that calendar and mark 希望) and registers the
+   month in `dutyshift/config/webform_index.json` (every doctor's permanent access token — one
+   URL per doctor for good, the page has a month switcher — plus every published month; only the
+   newest is open for answers, and only until it's closed, earlier ones are read-only) for the
+   Google Apps Script web app in `gas/` (deployed once by hand, its
+   `/exec` URL in `config.json`'s `url_webapp` — see `gas/README.md`). Doctors' links point at a
+   static copy of the page on GitHub Pages (`config.json`'s `url_page`; `web/index.html`, built
+   by `gas/build_page.py` and deployed by `.github/workflows/pages.yml`). That page calls the
+   script's JSON API (`doPost`) without cookies, because opening `/exec` directly breaks for
+   anyone signed in to several Google accounts (`/u/1/`). `script/webform.py::survey_base_url`
+   picks `url_page`, falling back to `url_webapp`. Ask also writes `webform_links.csv`,
+   and drafts one personal email per doctor carrying their own URL
+   (`script/webform.py`). **Google Form**: creates the availability Google Form
    (every question built from scratch via `forms.batchUpdate`, but the form file itself is a
    Drive **copy** of an empty settings-only template form — `id_template_form`, read fresh from
    Drive, `dutyshift/config/config.json`, on every click; see
@@ -77,23 +101,34 @@ Form...`, ending `Done`):
    `quizSettings`/`emailCollectionType`, so the "回答のコピーを回答者に送信" (email the respondent a
    copy of their response) setting can only be enabled by hand once on that template and
    inherited by each copy. The template must stay empty; `prepare_form` refuses to run if it
-   isn't, since every item is created at an explicit `location.index`), copies forward next month's `dutyshift/config/member`
-   tab from the nearest prior month (`script/helper.py::ensure_member_sheet`, never overwrites an
-   existing tab), and drafts (never sends) a notification email to active doctors via Gmail,
-   using a required response deadline date picker and wording read fresh from Drive
+   isn't, since every item is created at an explicit `location.index`), and drafts (never sends)
+   a notification email to active doctors via Gmail, using a required response deadline date
+   picker and wording read fresh from Drive
    (`dutyshift/template/announce.json`; see `script/helper.py::load_email_template`). Holidays
    and ECT-cancel — only ever used by this stage — are picked here as two week-per-row calendar
    grids (`script/gui.py::_CalendarSelector`); Holidays defaults to that month's official Japanese
    holidays via `jpholiday`, with weekend cells locked on since weekends are always holidays
    automatically regardless of this selection. The deadline is also saved to Drive
-   (`dutyshift/result/<year>/<month>/deadline.json`) for "Collect" to reuse.
-2. **Collect** — `script/collect.py::collect_availability`, parses form responses and drafts
-   (never sends) a reminder email Bcc'd to not-yet-answered doctors (wording from
-   `dutyshift/template/reminder.json`), reusing the deadline saved by "Ask" — no
-   separate opt-in checkbox; it's a no-op once everyone has answered.
-3. **Assign** — `script/assign.py::optimize_count_and_assign`, runs the two-stage MILP. Its
+   (`dutyshift/result/<year>/<month>/deadline.json`) for the reminder and 回答状況 to reuse.
+3. **回答状況 (Collect)** — `script/collect.py`. Detects which survey the month folder holds
+   (`webform.json` → the web app's `webform_response/<id_member>.json` files via
+   `script/webform.py::read_webform_responses`; else the Google Form via `_parse_form_responses`;
+   both present → error), both readers returning the same shape. Four separate actions:
+   `survey_status` (read-only table: who answered, when, ◎/× counts, comments);
+   `draft_reminder` (drafts, never sends, a reminder to not-yet-answered doctors — Google Form:
+   one Bcc'd draft; web app: one personal draft each with their own URL; wording from
+   `dutyshift/template/reminder.json`, deadline from `deadline.json`);
+   `collect_availability` (**closes the survey first** — the web app's month gets `closed_at` in
+   `webform_index.json` via `script/webform.py::set_webform_closed`, the Google Form stops
+   accepting responses — then reads the answers into `availability.csv` & co., so what's
+   collected is final); `set_survey_open` (reopen, e.g. for a late answer, then collect again).
+4. **割当 (Assign)** — the month's roster as a grid (`script/helper.py::load_assign_view`: dates ×
+   duties, doctors' names, per-doctor counts, warnings from `deviation_summary.csv`/
+   `closeduty.csv`). Clicking a cell pins a doctor there (menu grouped by their answer ◎/○/×);
+   pins are written to `assign_manual.csv` (`write_manual_assign`) when the optimizer runs.
+   `script/assign.py::optimize_count_and_assign` runs the two-stage MILP. Its
    hyperparameters (score-deviation weights, close-duty thresholds, `type_limit`, etc.) are
-   editable widgets in a collapsed "Advanced solver parameters" section (`_CollapsibleBox`).
+   editable widgets in a collapsed 詳細設定 section (`_CollapsibleBox`), labeled in Japanese.
    Both stages solve through `script/helper.py::make_solver` (CBC, log suppressed, search-time
    budget, pinned random seeds -- the models are degenerate enough that an unpinned CBC returns a
    different roster every run *and* swings from 42s to 1241s on the same instance), and check
@@ -105,25 +140,42 @@ Form...`, ending `Done`):
    `drive_io.read_json`/`write_json`: named presets in `dutyshift/config/solver_presets.json`,
    and an automatic per-month audit record (`dutyshift/result/<year>/<month>/solver_params.json`)
    written on every successful run. The panel seeds its defaults from the nearest prior month's
-   audit record on build, falling back to hardcoded defaults if none exists.
-4. **Notify** — four steps stacked in one tab: `script/notify.py::create_assignment_sheet`
-   (the human-readable "調整結果" Google Sheet); `draft_dropin_notification` (drafts, never
-   sends, an email to active doctors linking to that sheet, wording from
-   `dutyshift/template/dropin.json` — meant for a last look before publishing); `update_calendar`
-   (publishes to Google Calendar, target `id_calendar` read fresh from
+   audit record on build, falling back to hardcoded defaults if none exists. A successful run
+   also updates the sheet and, if the month is already on the calendar, offers the calendar
+   changes (below). Re-running after the provisional roster went out asks first, since it
+   rebuilds the roster and drops swaps applied since.
+5. **通知・公開 (Notify)** — four steps: `script/notify.py::create_assignment_sheet`
+   (the human-readable "調整結果" Google Sheet, overwritten in place, same link);
+   `draft_dropin_notification` (drafts, never sends, the provisional-roster email linking to that
+   sheet, wording from `dutyshift/template/dropin.json`); calendar — `preview_calendar` (read-only
+   diff against the events already there) shown in a confirmation dialog, then `update_calendar`
+   (publishes only the differences, target `id_calendar` read fresh from
    `dutyshift/config/config.json`); `draft_fixed_notification` (drafts, never sends, an email
    announcing the finalized roster, Bcc'd to active doctors plus any extras configured in
    `dutyshift/config/config.json`'s `l_email_extra_fixed`, wording from
    `dutyshift/template/fixed.json`).
-5. **Replace** — one tab holding both check and apply steps stacked, since apply always needs
-   a specific check's result: `script/replace.py::check_replacement` /`replace_assignment` handle
-   shift-swap requests. `check_replacement`'s result is held on `state.d_replace_checked` (the
-   only value that flows between steps in memory) and consumed by the apply step below it.
+6. **交代 (Replace)** — **independent of the month selector**: from the provisional roster until
+   the end of the month, swap requests (the standing Google Form, read once by
+   `script/replace.py::read_replacement_requests`) can be for this month or next month, so it
+   checks both (whichever has a roster) with `check_replacement` and lists every pending swap
+   in one table, one checkbox each; rows that can't be applied (no such slot, a name not on the
+   roster) are shown but not selectable. Applying runs `replace_assignment` per month, updates
+   each month's sheet, and for months already on the calendar shows the calendar changes for
+   confirmation before publishing them.
 
-Each tab only wires widgets to these unchanged `script/*.py` functions — the pipeline logic
-itself did not change. Every `build_*_panel(state)` function returns a plain `QWidget` and can
-still be embedded/shown on its own (e.g. from a scratch script) if needed for debugging just one
-stage.
+Each tab only wires widgets to `script/*.py` functions. Every `build_*_panel(state)` returns a
+plain `QWidget` and can still be shown on its own for debugging one stage.
+
+**Progress record**: steps that leave no file of their own record when they ran in the month
+folder's `progress.json` (`script/progress.py::mark_progress`: `assigned`, `replaced`, `sheet`,
+`dropin`, `calendar`, `fixed`). The progress panel combines it with the files each stage writes;
+`assigned`/`replaced` newer than `sheet`/`calendar` is how an unreflected roster change is
+spotted. Months processed before this existed show those steps as 記録なし.
+
+**Threads**: the memoized Google API clients are shared and httplib2 isn't thread-safe, so every
+`_Worker` runs under one lock (`_API_LOCK`); `_run_bg` (quiet read-only lookups for the progress
+panel and the tables) queues behind any running action. A function given to `_run_bg` must not
+print (its stdout isn't captured).
 
 All runtime data (`config/member` doctor roster, per-month generated CSVs) lives in a
 `dutyshift` folder on **Google Drive**, read/written directly via the Drive API
@@ -139,15 +191,19 @@ old `lp_root`). Nothing under the Drive `dutyshift` folder is version-controlled
 | File | Role |
 |---|---|
 | `main.py` | Entry point; opens the `PyQt5` window (`script/gui.py::AppState` + `build_app(state)`). |
-| `script/gui.py` | `PyQt5` GUI layer: `AppState` (shared widgets + cross-panel state, loads `config.local.json` once), one `build_*_panel()` function per pipeline stage, `build_app()` combining them into the single window `main.py` shows, and the `_Worker`/`_run_async` background-thread machinery every button click runs through. Wires widgets to the functions below; contains no pipeline logic itself. |
+| `script/gui.py` | `PyQt5` GUI layer (Japanese): `AppState` (shared widgets + cross-panel state, loads `config.local.json` once), the target-month/progress panel, one `build_*_panel()` function per pipeline stage, `build_app()` combining them into the single window `main.py` shows, and the `_Worker`/`_run_async`/`_run_bg` background-thread machinery. Wires widgets to the functions below; contains no pipeline logic itself. |
+| `script/progress.py` | Where a month stands (`month_status`, for the progress panel) and the per-month `progress.json` record (`mark_progress`). |
+| `script/roster.py` | The 名簿 step: create the month's roster tab and check it before the survey. |
 | `script/drive_io.py` | Google Drive-backed data I/O layer: OAuth credential caching/reuse (`get_credentials`/`get_services`), Drive folder resolution/creation, `read_csv`/`write_csv`/`read_gsheet`/`read_json`/`write_json`/`get_file_web_link`/`list_month_folders`, and `prep_drive_paths` (replaces the old local-path resolver `prep_dirs`). No pipeline logic. |
 | `script/parameter.py` | Fixed config: duty types, scoring weights, per-title duty eligibility, `str_email_button_html` (shared notification-email button styling). Edited rarely. Google resource IDs (`id_template_form`, `dict_itemid_form`, `id_calendar`) and every notification email's wording live on Drive instead — see `script/helper.py::load_drive_config`/`load_email_template` and the Drive folder layout bullet below. |
 | `script/helper.py` | Shared building blocks: calendar prep, roster loading/parsing, `load_drive_config`/`load_email_template` (Drive-backed config/email-template loaders, read fresh on every call), the Stage-1 count-optimization MILP (`optimize_count`), result extraction/CSV export (all via `script/drive_io.py`). |
 | `script/assign.py` | The Stage-2 assignment MILP (`build_assign_model`/`optimize_assign`) and orchestration (`optimize_count_and_assign`), including elastic infeasibility recovery. |
-| `script/form.py` | Creates the monthly availability Google Form. |
-| `script/collect.py` | Parses Google Form responses into an availability matrix. |
+| `script/form.py` | Builds the monthly availability survey: web app (via `script/webform.py`) or Google Form. |
+| `script/webform.py` | Web-app survey's Python side: builds/publishes `webform.json`, drafts personal emails, reads `webform_response/*.json`. |
+| `gas/` | The web app itself (Google Apps Script: `Code.gs` + `index`/`style`/`app.html`), deployed by hand; `gas/build_page.py` builds the static page `web/index.html` doctors open (GitHub Pages); `gas/preview.py` renders it locally with sample data. See `gas/README.md`. |
+| `script/collect.py` | Survey answers: status table, reminder drafts, close/reopen, and collecting them into an availability matrix. |
 | `script/notify.py` | Creates the assignment Google Sheet, drafts drop-in/fixed notification emails, and publishes/diffs the schedule against Google Calendar events. |
-| `script/replace.py` | Shift-swap request handling. |
+| `script/replace.py` | Shift-swap request handling (both the current and the next month). |
 | `script/check.py` | Small sanity-check helpers. |
 
 ## Conventions to know before editing
@@ -164,10 +220,13 @@ old `lp_root`). Nothing under the Drive `dutyshift` folder is version-controlled
 - Holidays are passed per-run as a plain list of day-of-month integers (`l_holiday`); weekends
   are always holidays automatically.
 - **Drive folder layout**: `dutyshift/config/member` (roster, a native Google Sheet with one
-  tab per month, `member_<yyyymm>`); `dutyshift/config/config.json` (`id_template_form`,
-  `id_calendar`, `l_email_extra_fixed`, `url_replace_form` — read fresh from Drive by
+  tab per month, `member_<yyyymm>`, plus a `weekly` tab — each doctor's regular weekly
+  unavailability, cells blank / `×` / `×第1,3`, read by `script/webform.py::read_weekly_schedule`); `dutyshift/config/config.json` (`id_template_form`,
+  `id_calendar`, `l_email_extra_fixed`, `url_replace_form`, `url_webapp`, `url_page` — read fresh from Drive by
   `script/helper.py::load_drive_config` on every call and edited directly on Drive, no code
-  change needed); `dutyshift/template/<name>.json` (one file
+  change needed); `dutyshift/config/webform_index.json` (web-app survey: permanent per-doctor
+  tokens and the published months — written by "Ask", see `script/webform.py`);
+  `dutyshift/template/<name>.json` (one file
   per notification email — `announce`/`reminder`/`dropin`/`fixed`, each `{subject, body,
   button_label}` — same seed-on-first-read pattern via `script/helper.py::load_email_template`);
   `dutyshift/result/<year>/

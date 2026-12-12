@@ -1,0 +1,847 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <base target="_top">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex, nofollow">
+  <title>当直希望調査</title>
+  <style>
+  :root {
+    --bg: #f4f5f7;
+    --card: #ffffff;
+    --text: #1f2430;
+    --muted: #6b7280;
+    --line: #e5e7eb;
+    --accent: #1d4ed8;
+    --sat: #2563eb;
+    --sun: #dc2626;
+
+    /* availability codes: 0 不可 / 1 可 / 2 希望 */
+    --v0-bg: #fdecec; --v0-fg: #b42318; --v0-bd: #f5c2bd;
+    --v1-bg: #e4f4ec; --v1-fg: #17703f; --v1-bd: #b9e2cb;
+    --v2-bg: #17803f; --v2-fg: #ffffff; --v2-bd: #17803f;
+    --unset: #d97706;
+
+    --radius: 12px;
+    --dock-h: 64px;
+  }
+
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 15px/1.6 -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Hiragino Kaku Gothic ProN",
+          "Noto Sans JP", "Yu Gothic", Meiryo, sans-serif;
+  }
+  button { font: inherit; color: inherit; }
+  [hidden] { display: none !important; }
+
+  .page {
+    max-width: 760px;
+    margin: 0 auto;
+    padding: 20px 12px calc(var(--dock-h) + 32px);
+  }
+
+  /* ------------------------------------------------------------ header */
+  .hero { padding: 12px 8px 20px; }
+  .months { display: flex; gap: 6px; overflow-x: auto; margin: 0 0 10px; padding-bottom: 2px; }
+  .months button {
+    flex: none; border: 1px solid var(--line); background: #fff; color: var(--muted);
+    border-radius: 999px; padding: 4px 12px; font-size: 13px; cursor: pointer;
+  }
+  .months button[aria-current="true"] { background: var(--text); border-color: var(--text); color: #fff; font-weight: 600; }
+  .months button .open { margin-left: 4px; font-size: 11px; color: #17703f; font-weight: 700; }
+  .months button[aria-current="true"] .open { color: #9ee6bd; }
+  .notice {
+    margin: 12px 0 0; padding: 10px 12px; border-radius: 10px;
+    background: #eef2f7; color: #374151; font-size: 14px;
+  }
+  .loading .page { opacity: .45; pointer-events: none; transition: opacity .15s; }
+
+  /* first load of the static page (gas/build_page.py), and a page that can't load at all */
+  .boot-msg, .fatal-box { display: none; }
+  .booting .boot-msg { display: block; margin: 96px 0 0; text-align: center; color: var(--muted); }
+  .fatal .fatal-box {
+    display: block; max-width: 480px; margin: 48px auto 0; background: var(--card);
+    border-radius: var(--radius); padding: 28px; box-shadow: 0 1px 3px rgba(0,0,0,.08);
+  }
+  .fatal-box h1 { font-size: 18px; margin: 0 0 12px; }
+  .fatal-box p { margin: 0; }
+  .booting .page, .booting .dock, .fatal .page, .fatal .dock { display: none; }
+  .hero h1 { margin: 2px 0 6px; font-size: 22px; line-height: 1.35; }
+  .who { margin: 0 0 10px; font-size: 16px; }
+  .who span { font-weight: 600; }
+  .meta { display: flex; flex-wrap: wrap; gap: 8px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 3px 10px; border-radius: 999px;
+    background: #fff; border: 1px solid var(--line);
+    font-size: 13px; color: var(--muted);
+  }
+  .pill.done { background: #e4f4ec; border-color: #b9e2cb; color: #17703f; }
+  .pill.dirty { background: #fff7e6; border-color: #fcd9a0; color: #9a5b00; }
+  .desc { margin: 12px 0 0; color: var(--muted); font-size: 14px; }
+
+  /* ------------------------------------------------------------ cards */
+  .card {
+    background: var(--card);
+    border-radius: var(--radius);
+    box-shadow: 0 1px 2px rgba(16, 24, 40, .06), 0 1px 3px rgba(16, 24, 40, .04);
+    padding: 18px 16px;
+    margin-bottom: 14px;
+  }
+  .card-head { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
+  .card-head h2 { margin: 0; font-size: 17px; }
+  .step {
+    display: inline-grid; place-items: center;
+    width: 24px; height: 24px; border-radius: 50%;
+    background: var(--accent); color: #fff; font-size: 13px; font-weight: 700;
+  }
+  .hint { margin: 0 0 14px; color: var(--muted); font-size: 13px; }
+  .hint strong { color: var(--text); }
+
+  .field { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-top: 12px; }
+  .field-label { min-width: 9em; font-weight: 600; font-size: 14px; }
+  .field.invalid .field-label { color: var(--sun); }
+
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  .seg button {
+    border: 0; background: #fff; padding: 7px 18px; cursor: pointer; font-size: 14px;
+  }
+  .seg button + button { border-left: 1px solid var(--line); }
+  .seg button[aria-checked="true"] { background: var(--accent); color: #fff; font-weight: 600; }
+
+  .actions { display: flex; justify-content: flex-end; margin-top: 14px; }
+
+  .btn {
+    border: 1px solid var(--line); background: #fff; border-radius: 10px;
+    padding: 9px 18px; font-size: 14px; font-weight: 600; cursor: pointer;
+  }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn.ghost { border-color: transparent; color: var(--muted); }
+  .btn:disabled { opacity: .55; cursor: default; }
+
+  textarea {
+    width: 100%; resize: vertical; padding: 10px 12px;
+    border: 1px solid var(--line); border-radius: 10px; font: inherit;
+  }
+  textarea:focus { outline: 2px solid #bfd3fb; border-color: var(--accent); }
+
+  .footnote { text-align: center; color: var(--muted); font-size: 12px; margin: 18px 0 0; }
+
+  /* ------------------------------------------------------------ availability marks */
+  .mark {
+    display: inline-flex; align-items: center; justify-content: center;
+    border: 1px solid var(--line); background: #fff; color: var(--muted);
+    border-radius: 7px; cursor: pointer; user-select: none; -webkit-user-select: none;
+    -webkit-tap-highlight-color: transparent; touch-action: manipulation;
+    transition: background-color .12s, color .12s, border-color .12s, transform .08s;
+  }
+  .mark:active { transform: scale(.94); }
+  .mark.v0 { background: var(--v0-bg); color: var(--v0-fg); border-color: var(--v0-bd); }
+  .mark.v1 { background: var(--v1-bg); color: var(--v1-fg); border-color: var(--v1-bd); }
+  .mark.v2 { background: var(--v2-bg); color: var(--v2-fg); border-color: var(--v2-bd); font-weight: 700; }
+  .mark.unset { border: 1.5px dashed var(--unset); color: var(--unset); background: #fffbeb; }
+  .mark.flash { animation: flash .9s ease-out; }
+  @keyframes flash {
+    0% { box-shadow: 0 0 0 0 rgba(29, 78, 216, .55); }
+    100% { box-shadow: 0 0 0 7px rgba(29, 78, 216, 0); }
+  }
+
+  /* ------------------------------------------------------------ legend */
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 0 0 10px; font-size: 12px; color: var(--muted); }
+  .legend .mark { width: 22px; height: 20px; font-size: 12px; cursor: default; margin-right: 4px; }
+  .legend .item { display: inline-flex; align-items: center; }
+  .legend .ovr-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); margin: 0 6px 0 4px; }
+
+  /* ------------------------------------------------------------ calendar */
+  .cal { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 3px; }
+  .cal .dow { text-align: center; font-size: 12px; font-weight: 600; color: var(--muted); padding: 2px 0; }
+  .cal .dow.w5 { color: var(--sat); }
+  .cal .dow.w6 { color: var(--sun); }
+  .day {
+    min-height: 64px; border-radius: 8px; padding: 3px; background: #fafafa;
+    border: 1px solid #eef0f3; display: flex; flex-direction: column; gap: 3px;
+  }
+  .day.blank { background: transparent; border-color: transparent; }
+  .day.holiday { background: #fff6f6; border-color: #fbe3e3; }
+  .day.holiday-wday { border-color: #f7c7c7; }
+  .day-num {
+    border: 0; background: transparent; padding: 0 2px; text-align: left; cursor: pointer; touch-action: manipulation;
+    font-size: 13px; font-weight: 700; line-height: 1.4; display: flex; align-items: center; gap: 3px;
+  }
+  .day.w5 .day-num { color: var(--sat); }
+  .day.w6 .day-num, .day.holiday .day-num { color: var(--sun); }
+  .day-num .tag { font-size: 10px; font-weight: 600; background: #fde2e2; color: var(--sun); border-radius: 4px; padding: 0 3px; }
+  .chip {
+    position: relative; width: 100%; height: 24px; padding: 0 3px; gap: 2px;
+    font-size: 11px; letter-spacing: -.02em; white-space: nowrap; overflow: hidden;
+    justify-content: space-between;
+  }
+  .chip .lb { overflow: hidden; text-overflow: clip; }
+  .chip .mk { flex: none; }
+  .chip.ovr::after {
+    content: ""; position: absolute; top: 2px; right: 2px;
+    width: 5px; height: 5px; border-radius: 50%; background: var(--accent);
+  }
+  .chip.v2.ovr::after { background: #fff; }
+
+  @media (min-width: 600px) {
+    .page { padding-top: 32px; }
+    .card { padding: 22px 24px; }
+    .cal { gap: 5px; }
+    .day { min-height: 84px; padding: 5px; gap: 4px; }
+    .chip { height: 26px; font-size: 12.5px; padding: 0 6px; }
+  }
+
+  .cal-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+  .btn.small { padding: 5px 10px; font-size: 12px; font-weight: 500; }
+  .summary { display: flex; flex-wrap: wrap; gap: 8px 16px; font-size: 13px; color: var(--muted); }
+  .summary b { color: var(--text); }
+
+  /* ------------------------------------------------------------ dock */
+  .dock {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 10;
+    background: rgba(255, 255, 255, .96);
+    border-top: 1px solid var(--line);
+    backdrop-filter: saturate(1.4) blur(8px);
+    -webkit-backdrop-filter: saturate(1.4) blur(8px);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .dock-inner {
+    max-width: 760px; margin: 0 auto; min-height: var(--dock-h);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px;
+  }
+  .cycle { display: flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); }
+  .cycle .mark { width: 24px; height: 24px; font-size: 13px; cursor: default; }
+  .cycle .mark:active { transform: none; }
+  .cycle .arrow { color: var(--muted); font-size: 11px; }
+  .dock-right { display: flex; align-items: center; gap: 10px; }
+  .remaining { font-size: 12px; color: var(--unset); font-weight: 600; text-align: right; line-height: 1.3; }
+  .remaining.ok { color: #17703f; }
+  .btn.submit { background: var(--accent); border-color: var(--accent); color: #fff; padding: 10px 16px; }
+
+  /* Phones: every pixel of width goes to the 7-column grids. */
+  @media (max-width: 480px) {
+    .page { padding-left: 6px; padding-right: 6px; }
+    .hero { padding-left: 10px; padding-right: 10px; }
+    .card { padding: 16px 10px; }
+    .card-head, .hint { padding: 0 4px; }
+    .cal { gap: 2px; }
+    .day { padding: 2px; gap: 2px; }
+    .chip { padding: 0 2px; gap: 0; font-size: 11px; letter-spacing: -.04em; }
+  }
+  @media (max-width: 400px) {
+    .cycle-label { display: none; }
+    .btn.submit { padding: 10px 12px; }
+  }
+
+  /* ------------------------------------------------------------ read-only (closed month) */
+  .readonly .dock, .readonly #btn-reset { display: none; }
+  .readonly .page { padding-bottom: 32px; }
+  .readonly .mark, .readonly .day-num, .readonly .seg button { cursor: default; }
+  .readonly .mark:active { transform: none; }
+  .readonly .hint-edit { display: none; }
+
+  /* ------------------------------------------------------------ toast / modal */
+  .toast {
+    position: fixed; left: 50%; bottom: calc(var(--dock-h) + 16px + env(safe-area-inset-bottom));
+    transform: translate(-50%, 20px); opacity: 0; pointer-events: none; z-index: 20;
+    max-width: min(92vw, 520px); padding: 10px 16px; border-radius: 10px;
+    background: #1f2430; color: #fff; font-size: 14px; box-shadow: 0 6px 20px rgba(0, 0, 0, .18);
+    transition: opacity .2s, transform .2s;
+  }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); }
+  .toast.error { background: #b42318; }
+
+  .modal {
+    position: fixed; inset: 0; z-index: 30; background: rgba(17, 24, 39, .45);
+    display: grid; place-items: center; padding: 16px;
+  }
+  .modal-box { background: #fff; border-radius: 14px; padding: 20px; max-width: 420px; width: 100%; }
+  .modal-box h3 { margin: 0 0 8px; font-size: 17px; }
+  .modal-box p { margin: 0 0 16px; font-size: 14px; color: var(--muted); }
+  .modal-actions { display: flex; flex-direction: column; gap: 8px; }
+</style>
+
+</head>
+<body>
+  <p class="boot-msg" id="boot-msg">読み込み中…</p>
+  <div class="fatal-box" id="fatal-box">
+    <h1>当直希望調査</h1>
+    <p id="fatal-text"></p>
+  </div>
+
+  <main class="page">
+    <header class="hero">
+      <nav class="months" id="months" aria-label="対象月"></nav>
+      <h1 id="h-title"></h1>
+      <p class="who"><span id="h-name"></span> 先生</p>
+      <div class="meta">
+        <span class="pill" id="h-deadline"></span>
+        <span class="pill" id="h-status"></span>
+      </div>
+      <p class="desc" id="h-desc"></p>
+      <p class="notice" id="h-closed" hidden>この月の受付は終了しました。ご回答内容の確認のみできます。</p>
+      <p class="notice" id="h-noanswer" hidden>この月のご回答はありません。</p>
+    </header>
+
+    <section class="card" id="sec-basic" hidden>
+      <div class="card-head"><h2>基本情報</h2></div>
+      <div class="field" id="f-designation" hidden>
+        <span class="field-label">指定医の有無</span>
+        <div class="seg" role="radiogroup" aria-label="指定医の有無" data-field="designation">
+          <button type="button" role="radio" data-value="true">指定医</button>
+          <button type="button" role="radio" data-value="false">非指定医</button>
+        </div>
+      </div>
+      <div class="field" id="f-assign-twice" hidden>
+        <span class="field-label">月2回ご担当の可否</span>
+        <div class="seg" role="radiogroup" aria-label="月2回ご担当の可否" data-field="assign_twice">
+          <button type="button" role="radio" data-value="true">可</button>
+          <button type="button" role="radio" data-value="false">不可</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="card" id="sec-calendar">
+      <div class="card-head"><span class="step">1</span><h2>カレンダー</h2></div>
+      <p class="hint hint-edit">登録されている週間スケジュールをもとに、<strong>可（○）・不可（×）</strong>を入れてあります。今月のご予定に合わせて修正し、<strong>当直を希望する日は◎</strong>にしてください。不定期のご予定がある日は×にしてください。枠を押すたびに <strong>○ → × → ◎ → ○</strong> の順に変わります。日付を押すと、その日の枠をまとめて変更できます。</p>
+      <div class="legend" id="legend"></div>
+      <div class="cal" id="calendar"></div>
+      <div class="cal-foot">
+        <div class="summary" id="summary"></div>
+        <button type="button" class="btn ghost small" id="btn-reset">はじめの状態に戻す</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head"><span class="step">2</span><h2>ご意見・ご要望</h2></div>
+      <textarea id="request" rows="4" maxlength="2000" placeholder="任意"></textarea>
+    </section>
+
+    <p class="footnote">このページは毎月お使いいただけます（ブックマーク推奨）。提出後も、受付中はこのページから何度でも確認・修正できます。</p>
+  </main>
+
+  <div class="dock">
+    <div class="dock-inner">
+      <div class="cycle" aria-hidden="true">
+        <span class="cycle-label">押すたびに</span>
+        <span class="mark v1">○</span><span class="arrow">→</span><span class="mark v0">×</span><span class="arrow">→</span><span class="mark v2">◎</span>
+      </div>
+      <div class="dock-right">
+        <span class="remaining" id="remaining"></span>
+        <button type="button" class="btn submit" id="btn-submit">提出する</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <div class="modal" id="modal" hidden>
+    <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <h3 id="modal-title"></h3>
+      <p id="modal-text"></p>
+      <div class="modal-actions">
+        <button type="button" class="btn primary" data-choice="ok" id="modal-ok"></button>
+        <button type="button" class="btn ghost" data-choice="cancel">キャンセル</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+(function () {
+  var API = "https://script.google.com/macros/s/AKfycbzvTP4oobkHH9yqDLBFa1NdqNgre_jJzxQHgjsscvnEoYjylZbeqjwD6FXCuyvuOjPtXg/exec";
+  var NETWORK_ERROR = '通信に失敗しました。通信環境をご確認のうえ、再度お試しください。';
+  function runner() {
+    var ok = function () {}, ng = function () {};
+    function call(body) {
+      fetch(API, {
+        method: 'POST',
+        credentials: 'omit',      // no Google cookies: the /u/N/ multi-account rewrite never happens
+        redirect: 'follow',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },  // a simple request: no CORS preflight
+        body: JSON.stringify(body)
+      }).then(function (res) {
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return res.json();
+      }).then(function (res) {
+        if (res && res.ok) ok(res.result);
+        else ng(new Error((res && res.error) || NETWORK_ERROR));
+      }, function () {
+        ng(new Error(NETWORK_ERROR));
+      });
+    }
+    var r = {
+      withSuccessHandler: function (f) { ok = f; return r; },
+      withFailureHandler: function (f) { ng = f; return r; },
+      getPayload: function (token, ym) { call({ action: 'payload', t: token, ym: ym }); },
+      submitResponse: function (ym, token, answer) { call({ action: 'submit', ym: ym, t: token, answer: answer }); }
+    };
+    return r;
+  }
+  window.google = { script: {} };
+  Object.defineProperty(window.google.script, 'run', { get: runner });
+})();
+</script>
+<script type="application/json" id="payload"></script>
+  <script>
+(function () {
+  'use strict';
+
+  var MARK = { 0: '×', 1: '○', 2: '◎' };
+  var WORD = { 0: '不可', 1: '可', 2: '希望' };
+  var DOW = ['月', '火', '水', '木', '金', '土', '日'];
+
+  // The month on screen. Replaced wholesale by init() when switching months.
+  var P = null;        // payload from the server (gas/Code.gs::buildPayload_)
+  var state = null;    // the doctor's answer being edited
+  var initial = {};    // "<date>_<duty>" -> 0/1: the starting value from the registered weekly schedule
+  var dayByDate = {};
+  var NEXT = { 1: 0, 0: 2, 2: 1 };  // each tap: ○ -> × -> ◎ -> ○ ...
+  var sending = false;
+
+  function isCode(v) { return v === 0 || v === 1 || v === 2; }
+  function $(id) { return document.getElementById(id); }
+  function el(tag, cls, text) {
+    var node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text != null) node.textContent = text;
+    return node;
+  }
+  function each(nodes, fn) { Array.prototype.forEach.call(nodes, fn); }
+
+  /* ================================================================ init */
+
+  function init(payload) {
+    P = payload;
+    document.title = P.title;
+    var prev = P.previous || {};
+    state = {
+      avail: {},                  // "<date>_<duty>" -> 0/1/2
+      designation: typeof prev.designation === 'boolean' ? prev.designation : null,
+      assign_twice: typeof prev.assign_twice === 'boolean' ? prev.assign_twice : null,
+      submittedAt: prev.submitted_at || null,
+      dirty: false,
+    };
+    var unavailable = {};
+    (P.initial_unavailable || []).forEach(function (key) { unavailable[key] = true; });
+    initial = {};
+    dayByDate = {};
+    P.days.forEach(function (day) {
+      dayByDate[day.date] = day;
+      day.duties.forEach(function (duty) {
+        var key = day.date + '_' + duty;
+        initial[key] = unavailable[key] ? 0 : 1;
+        state.avail[key] = isCode(prev.availability && prev.availability[key]) ? prev.availability[key] : initial[key];
+      });
+    });
+
+    document.body.classList.toggle('readonly', !P.editable);
+    $('request').value = prev.request || '';
+    $('request').readOnly = !P.editable;
+    $('btn-submit').textContent = state.submittedAt ? '再提出する' : '提出する';
+
+    renderMonths();
+    renderHeader();
+    renderBasic();
+    renderLegend();
+    renderCalendar();
+  }
+
+  function markClass(base, v) {
+    return base + ' mark ' + (isCode(v) ? 'v' + v : 'unset');
+  }
+
+  /* ================================================================ months */
+
+  function renderMonths() {
+    var nav = $('months');
+    nav.innerHTML = '';
+    nav.hidden = P.months.length <= 1;
+    P.months.forEach(function (m) {
+      var btn = el('button', null, Number(m.ym.slice(0, 4)) + '年' + Number(m.ym.slice(4)) + '月');
+      btn.type = 'button';
+      btn.setAttribute('aria-current', String(m.ym === P.ym));
+      if (m.editable) btn.appendChild(el('span', 'open', '受付中'));
+      btn.onclick = function () { switchMonth(m.ym); };
+      nav.appendChild(btn);
+    });
+  }
+
+  function switchMonth(ym) {
+    if (ym === P.ym || sending) return;
+    if (state.dirty && !window.confirm('未提出の変更があります。破棄して月を切り替えますか？')) return;
+    document.body.classList.add('loading');
+    google.script.run
+      .withSuccessHandler(function (payload) {
+        document.body.classList.remove('loading');
+        init(payload);
+        window.scrollTo(0, 0);
+      })
+      .withFailureHandler(function (err) {
+        document.body.classList.remove('loading');
+        toast((err && err.message) || '読み込みに失敗しました。', true);
+      })
+      .getPayload(P.token, ym);
+  }
+
+  /* ================================================================ header */
+
+  function renderHeader() {
+    $('h-title').textContent = P.title;
+    $('h-name').textContent = P.name;
+    $('h-desc').textContent = P.description || '';
+    $('h-desc').hidden = !P.editable;
+    $('h-deadline').textContent = P.deadline ? '締切 ' + P.deadline : '締切 未設定';
+    $('h-deadline').hidden = !P.editable;
+    $('h-closed').hidden = P.editable;
+    $('h-noanswer').hidden = P.editable || !!state.submittedAt;
+    document.title = P.title;
+    renderStatus();
+  }
+
+  function formatTime(iso) {
+    var d = new Date(iso);
+    function pad(n) { return (n < 10 ? '0' : '') + n; }
+    return (d.getMonth() + 1) + '/' + d.getDate() + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+  }
+
+  function renderStatus() {
+    var pill = $('h-status');
+    if (state.dirty && state.submittedAt) {
+      pill.className = 'pill dirty';
+      pill.textContent = '変更あり（未提出）';
+    } else if (state.submittedAt) {
+      pill.className = 'pill done';
+      pill.textContent = '提出済み ' + formatTime(state.submittedAt);
+    } else {
+      pill.className = 'pill';
+      pill.textContent = '未提出';
+    }
+  }
+
+  function markDirty() {
+    state.dirty = true;
+    renderStatus();
+  }
+
+  /* ================================================================ basic info */
+
+  function renderBasic() {
+    $('sec-basic').hidden = !(P.ask_designation || P.ask_assign_twice);
+    $('f-designation').hidden = !P.ask_designation;
+    $('f-assign-twice').hidden = !P.ask_assign_twice;
+    each(document.querySelectorAll('.seg'), function (seg) {
+      var field = seg.getAttribute('data-field');
+      seg.parentNode.classList.remove('invalid');
+      each(seg.querySelectorAll('button'), function (btn) {
+        var value = btn.getAttribute('data-value') === 'true';
+        btn.setAttribute('aria-checked', String(state[field] === value));
+        btn.onclick = function () {
+          if (!P.editable) return;
+          state[field] = value;
+          markDirty();
+          renderBasic();
+        };
+      });
+    });
+  }
+
+  /* ================================================================ calendar */
+
+  function renderLegend() {
+    var legend = $('legend');
+    legend.innerHTML = '';
+    [0, 1, 2].forEach(function (v) {
+      var item = el('span', 'item');
+      item.appendChild(el('span', 'mark v' + v, MARK[v]));
+      item.appendChild(document.createTextNode(WORD[v]));
+      legend.appendChild(item);
+    });
+    var ovr = el('span', 'item');
+    ovr.appendChild(el('span', 'ovr-dot'));
+    ovr.appendChild(document.createTextNode('はじめの状態から変更'));
+    legend.appendChild(ovr);
+    var abbr = el('span', 'item');
+    abbr.textContent = P.duties.map(function (d) {
+      return P.duty_short[d] === P.duty_labels[d] ? null : P.duty_short[d] + '＝' + P.duty_labels[d];
+    }).filter(Boolean).join('　');
+    if (abbr.textContent) legend.appendChild(abbr);
+  }
+
+  function renderCalendar() {
+    var cal = $('calendar');
+    cal.innerHTML = '';
+    DOW.forEach(function (name, wday) { cal.appendChild(el('div', 'dow w' + wday, name)); });
+    if (P.days.length > 0) {
+      for (var i = 0; i < P.days[0].wday; i++) cal.appendChild(el('div', 'day blank'));
+    }
+
+    P.days.forEach(function (day) {
+      var cls = 'day w' + day.wday + (day.holiday ? ' holiday' : '') + (day.holiday_wday ? ' holiday-wday' : '');
+      var cell = el('div', cls);
+      var num = el('button', 'day-num');
+      num.type = 'button';
+      num.appendChild(document.createTextNode(String(day.date)));
+      if (day.holiday_wday) num.appendChild(el('span', 'tag', '祝'));
+      num.onclick = function () { paintDay(day); };
+      cell.appendChild(num);
+
+      day.duties.forEach(function (duty) {
+        var key = day.date + '_' + duty;
+        var v = state.avail[key];
+        var chip = el('button', markClass('chip', v) + (v !== initial[key] ? ' ovr' : ''));
+        chip.type = 'button';
+        chip.setAttribute('data-key', key);
+        chip.setAttribute('aria-label', day.label + ' ' + P.duty_labels[duty] + ': ' + (isCode(v) ? WORD[v] : '未入力'));
+        chip.appendChild(el('span', 'lb', P.duty_short[duty]));
+        chip.appendChild(el('span', 'mk', isCode(v) ? MARK[v] : '?'));
+        cell.appendChild(chip);
+      });
+      cal.appendChild(cell);
+    });
+    renderSummary();
+  }
+
+  function nextValue(v) { return isCode(v) ? NEXT[v] : 1; }
+
+  function setAvail(key, v) {
+    if (state.avail[key] === v) return false;
+    state.avail[key] = v;
+    return true;
+  }
+
+  /** Tapping a date steps the whole day: every slot gets the value after its first slot's. */
+  function paintDay(day) {
+    if (!P.editable || day.duties.length === 0) return;
+    var v = nextValue(state.avail[day.date + '_' + day.duties[0]]);
+    var changed = false;
+    day.duties.forEach(function (duty) { changed = setAvail(day.date + '_' + duty, v) || changed; });
+    if (changed) { markDirty(); renderCalendar(); }
+  }
+
+  function renderSummary() {
+    var count = { 0: 0, 1: 0, 2: 0, unset: 0 };
+    Object.keys(state.avail).forEach(function (key) {
+      var v = state.avail[key];
+      if (isCode(v)) count[v]++; else count.unset++;
+    });
+    var summary = $('summary');
+    summary.innerHTML = '';
+    [2, 1, 0].forEach(function (v) {
+      var s = el('span');
+      s.appendChild(document.createTextNode(WORD[v] + ' '));
+      s.appendChild(el('b', null, String(count[v])));
+      summary.appendChild(s);
+    });
+
+    var remaining = $('remaining');
+    if (count.unset > 0) {
+      remaining.className = 'remaining';
+      remaining.textContent = '未入力 ' + count.unset;
+    } else {
+      remaining.className = 'remaining' + (count[2] > 0 ? ' ok' : '');
+      remaining.textContent = '希望 ' + count[2] + ' 枠';
+    }
+  }
+
+  /* ================================================================ reset */
+
+  function changedKeys() {
+    return Object.keys(state.avail).filter(function (k) { return state.avail[k] !== initial[k]; });
+  }
+
+  function onReset() {
+    if (!P.editable) return;
+    var n = changedKeys().length;
+    if (n === 0) { toast('はじめの状態のままです'); return; }
+    openModal('はじめの状態に戻す',
+      '登録されている週間スケジュールどおりの状態に戻します。変更した ' + n + ' 枠（◎ を含む）が元に戻ります。',
+      'はじめの状態に戻す',
+      function (choice) {
+        if (choice !== 'ok') return;
+        Object.keys(initial).forEach(function (k) { state.avail[k] = initial[k]; });
+        markDirty();
+        renderCalendar();
+        toast(n + ' 枠を元に戻しました');
+      });
+  }
+
+
+  /* ================================================================ painting input */
+
+  // Each tap steps one cell ○ -> × -> ◎ -> ○. With a mouse, press-and-drag steps the first
+  // cell and gives every other cell the pointer crosses that same value.
+  var dragValue = null;   // non-null while a mouse drag is in progress
+
+  function keyOf(target) {
+    var cell = target && target.closest ? target.closest('[data-key]') : null;
+    return cell ? cell.getAttribute('data-key') : null;
+  }
+
+  function stepCell(key) {
+    var v = nextValue(state.avail[key]);
+    setAvail(key, v);
+    markDirty();
+    renderCalendar();
+    return v;
+  }
+
+  function bindPainting(container) {
+    container.addEventListener('click', function (e) {
+      if (!P.editable || (e.detail !== 0 && dragValue !== null)) return; // handled by the drag
+      var key = keyOf(e.target);
+      if (key) stepCell(key); // touch, keyboard
+    });
+    container.addEventListener('pointerdown', function (e) {
+      if (!P.editable || e.pointerType !== 'mouse' || e.button !== 0) return;
+      var key = keyOf(e.target);
+      if (!key) return;
+      e.preventDefault();
+      dragValue = stepCell(key);
+    });
+    container.addEventListener('pointerover', function (e) {
+      if (dragValue === null) return;
+      var key = keyOf(e.target);
+      if (key && setAvail(key, dragValue)) { markDirty(); renderCalendar(); }
+    });
+  }
+  window.addEventListener('pointerup', function () {
+    // Let the click that follows this pointerup see the drag and skip itself.
+    setTimeout(function () { dragValue = null; }, 0);
+  });
+
+  /* ================================================================ toast / modal */
+
+  var toastTimer = null;
+  function toast(message, isError) {
+    var t = $('toast');
+    t.textContent = message;
+    t.className = 'toast show' + (isError ? ' error' : '');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { t.className = 'toast' + (isError ? ' error' : ''); }, 3200);
+  }
+
+  function openModal(title, text, okLabel, onChoice) {
+    var modal = $('modal');
+    $('modal-title').textContent = title;
+    $('modal-text').textContent = text;
+    $('modal-ok').textContent = okLabel;
+    modal.hidden = false;
+    each(modal.querySelectorAll('[data-choice]'), function (btn) {
+      btn.onclick = function () {
+        modal.hidden = true;
+        onChoice(btn.getAttribute('data-choice'));
+      };
+    });
+  }
+
+  /* ================================================================ submit */
+
+  function collectAnswer() {
+    return {
+      availability: state.avail,
+      overridden: changedKeys(),
+      designation: P.ask_designation ? state.designation : null,
+      assign_twice: P.ask_assign_twice ? state.assign_twice : null,
+      request: $('request').value,
+    };
+  }
+
+  function validate() {
+    if (P.ask_designation && state.designation === null) {
+      $('f-designation').classList.add('invalid');
+      $('f-designation').scrollIntoView({ behavior: 'smooth', block: 'center' });
+      return '指定医の有無を選択してください';
+    }
+    if (P.ask_assign_twice && state.assign_twice === null) {
+      $('f-assign-twice').classList.add('invalid');
+      $('f-assign-twice').scrollIntoView({ behavior: 'smooth', block: 'center' });
+      return '月2回ご担当の可否を選択してください';
+    }
+    var missing = Object.keys(state.avail).filter(function (k) { return !isCode(state.avail[k]); });
+    if (missing.length > 0) {
+      var chips = missing.map(function (k) { return document.querySelector('.chip[data-key="' + k + '"]'); });
+      chips.forEach(function (c) { if (c) { c.classList.remove('flash'); void c.offsetWidth; c.classList.add('flash'); } });
+      if (chips[0]) chips[0].scrollIntoView({ behavior: 'smooth', block: 'center' });
+      return '未入力の枠が ' + missing.length + ' 件あります（点線の枠）';
+    }
+    return null;
+  }
+
+  function onSubmit() {
+    if (sending || !P.editable) return;
+    var error = validate();
+    if (error) { toast(error, true); return; }
+    var btn = $('btn-submit');
+    var ym = P.ym;
+    sending = true;
+    btn.disabled = true;
+    btn.textContent = '送信中…';
+    google.script.run
+      .withSuccessHandler(function (res) {
+        sending = false;
+        btn.disabled = false;
+        btn.textContent = '再提出する';
+        if (P.ym !== ym) return;
+        state.submittedAt = res.submitted_at;
+        state.dirty = false;
+        renderStatus();
+        toast('提出しました。受付中は何度でも修正できます。');
+      })
+      .withFailureHandler(function (err) {
+        sending = false;
+        btn.disabled = false;
+        btn.textContent = state.submittedAt ? '再提出する' : '提出する';
+        toast((err && err.message) || '送信に失敗しました。通信環境をご確認ください。', true);
+      })
+      .submitResponse(ym, P.token, collectAnswer());
+  }
+
+  /* ================================================================ start */
+
+  bindPainting($('calendar'));
+  $('request').addEventListener('input', function () { if (P.editable) markDirty(); });
+  $('btn-reset').onclick = onReset;
+  $('btn-submit').onclick = onSubmit;
+  window.addEventListener('beforeunload', function (e) {
+    if (state && state.dirty) { e.preventDefault(); e.returnValue = ''; }
+  });
+
+  // Served by Apps Script (doGet), the payload comes embedded in the page. As the static page
+  // (gas/build_page.py), it is fetched for the doctor's token in the page's own URL.
+  function boot() {
+    var embedded = $('payload').textContent.trim();
+    if (embedded) { init(JSON.parse(embedded)); return; }
+    var params = new URLSearchParams(window.location.search);
+    var token = params.get('t');
+    if (!token) { fatal('URL が正しくありません。お送りしたメールのリンクから開いてください。'); return; }
+    document.body.classList.add('booting');
+    google.script.run
+      .withSuccessHandler(function (payload) {
+        document.body.classList.remove('booting');
+        init(payload);
+      })
+      .withFailureHandler(function (err) {
+        fatal((err && err.message) || '読み込みに失敗しました。時間をおいて再度お試しください。');
+      })
+      .getPayload(token, params.get('ym') || '');
+  }
+
+  function fatal(message) {
+    document.body.classList.remove('booting');
+    document.body.classList.add('fatal');
+    $('fatal-text').textContent = message;
+  }
+
+  boot();
+})();
+</script>
+
+</body>
+</html>

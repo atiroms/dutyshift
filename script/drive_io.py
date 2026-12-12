@@ -197,7 +197,10 @@ def get_services(config, l_scope):
         creds = get_credentials(config['credentials_path'], config['token_path'], l_scope)
         _dict_service_cache[key] = DriveServices(
             drive=build('drive', 'v3', credentials=creds),
-            forms=build('forms', 'v1', credentials=creds),
+            # static_discovery=False: the Forms discovery document bundled with the pinned
+            # google-api-python-client predates forms.setPublishSettings (used by
+            # script/form.py::prepare_form), so fetch the live one instead.
+            forms=build('forms', 'v1', credentials=creds, static_discovery=False),
             calendar=build('calendar', 'v3', credentials=creds),
             gmail=build('gmail', 'v1', credentials=creds),
             sheets=build('sheets', 'v4', credentials=creds),
@@ -256,7 +259,7 @@ def create_gdrive_folder(service_drive, id_folder_parent, name_folder_child):
     return {'new': new, 'id_folder_child': id_folder_child}
 
 
-def check_gdrive_path(service_drive, path):
+def check_gdrive_path(service_drive, path, quiet=False):
     l_folder = path.split('/')
     l_folder = [folder for folder in l_folder if folder != '']
     root = service_drive.files().get(
@@ -273,7 +276,8 @@ def check_gdrive_path(service_drive, path):
             id_folder_parent = result['id_folder_child']
             l_id_folder.append(id_folder_parent)
         else:
-            print('Missing path', path)
+            if not quiet:
+                print('Missing path', path)
             exist = False
             break
 
@@ -377,6 +381,12 @@ def _find_file_id(service_drive, id_folder, filename):
     ).execute(num_retries=n_retry_api)
     l_file = resp.get('files', [])
     return l_file[0]['id'] if l_file else None
+
+
+def find_file_id(service_drive, id_folder, filename):
+    """Id of the file named `filename` directly inside id_folder, or None -- silent, unlike
+    check_form_exists, for callers that only need to know whether something is there."""
+    return _find_file_id(service_drive, id_folder, filename)
 
 
 def _download_bytes(service_drive, id_file):
@@ -614,6 +624,33 @@ def read_json(service_drive, id_folder, filename, default=None):
 def write_json(service_drive, id_folder, filename, obj):
     buf = io.BytesIO(json.dumps(obj, indent=2, ensure_ascii=False).encode('utf-8'))
     return _upload_bytes(service_drive, id_folder, filename, buf, mimetype='application/json')
+
+
+def list_folder_files(service_drive, id_folder):
+    """Every non-folder, non-trashed file directly inside id_folder, as [{'id', 'name',
+    'modifiedTime'}, ...] (all pages). Used by script/webform.py to enumerate the per-doctor
+    response files the web app writes."""
+    l_file = []
+    page_token = None
+    while True:
+        resp = service_drive.files().list(
+            q=(
+                f"'{id_folder}' in parents "
+                "and mimeType != 'application/vnd.google-apps.folder' "
+                "and trashed = false"
+            ),
+            fields='nextPageToken, files(id, name, modifiedTime)',
+            pageSize=1000,
+            pageToken=page_token,
+        ).execute(num_retries=n_retry_api)
+        l_file.extend(resp.get('files', []))
+        page_token = resp.get('nextPageToken')
+        if not page_token:
+            return l_file
+
+
+def read_json_by_id(service_drive, id_file):
+    return json.loads(_download_bytes(service_drive, id_file).read().decode('utf-8'))
 
 
 def month_folder_path(year, month):
