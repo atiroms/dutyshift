@@ -2,15 +2,15 @@
 ###############################################################################
 # Libraries
 ###############################################################################
-import datetime, calendar, itertools
+import datetime, calendar, itertools, os, shutil
 import numpy as np, pandas as pd
 from math import ceil
-from pulp import LpProblem, LpVariable, LpStatus, LpSolutionIntegerFeasible, lpSum, lpDot, value, PULP_CBC_CMD
+from pulp import LpProblem, LpVariable, LpStatus, LpSolutionIntegerFeasible, lpSum, lpDot, value, PULP_CBC_CMD, COIN_CMD
 from ortoolpy import addvars
 from script.drive_io import (
     read_csv, write_csv, read_gsheet, read_json, check_form_exists, list_gsheet_tabs,
     copy_gsheet_tab, list_month_folders, month_folder_path, get_services, prep_drive_paths,
-    SCOPE_DRIVE_FORMS, n_retry_api,
+    list_folder_files, read_member_matrix_csv, SCOPE_DRIVE_FORMS, n_retry_api,
 )
 from script.parameter import dict_class_duty
 
@@ -28,6 +28,13 @@ from script.parameter import dict_class_duty
 # guaranteed timeout.
 SOLVER_TIME_LIMIT = 600
 
+# Where to look for a natively built `cbc` before falling back to the one bundled with PuLP.
+# PuLP 2.6.0's bundled macOS binary is x86_64-only, so on Apple Silicon it needs Rosetta -- without
+# it every solve fails with "OSError: [Errno 86] Bad CPU type in executable". `brew install cbc`
+# provides a native one; Homebrew's bin dirs are listed explicitly since a GUI launched outside a
+# login shell may not have them on PATH.
+CBC_SEARCH_PATH = os.pathsep.join([os.environ.get('PATH', ''), '/opt/homebrew/bin', '/usr/local/bin'])
+
 
 def make_solver(time_limit=SOLVER_TIME_LIMIT, msg=False):
     """CBC, configured explicitly instead of relying on LpProblem.solve()'s bare default.
@@ -39,8 +46,11 @@ def make_solver(time_limit=SOLVER_TIME_LIMIT, msg=False):
     different roster on every run, and on the count model it was also measurably slower and less
     reliable: n_member=50 solved to 132.975 in 41s with the seeds pinned, and to 132.982 (worse,
     and not proven optimal) in 1087s without."""
-    return PULP_CBC_CMD(msg=msg, timeLimit=time_limit,
-                        options=['randomSeed 1', 'randomCbcSeed 1'])
+    options = ['randomSeed 1', 'randomCbcSeed 1']
+    path_cbc = shutil.which('cbc', path=CBC_SEARCH_PATH)
+    if path_cbc is not None:
+        return COIN_CMD(path=path_cbc, msg=msg, timeLimit=time_limit, options=options)
+    return PULP_CBC_CMD(msg=msg, timeLimit=time_limit, options=options)
 
 
 def warn_if_not_proven_optimal(prob, label):
@@ -1073,6 +1083,74 @@ def load_manual_assign_options(config, year_plan, month_plan):
         l_manual.append({'date_duty': row['date_duty'], 'id_member': int(row['id_member'])})
 
     return l_date_duty, dict_member_name, l_manual
+
+
+def load_assign_view(config, year_plan, month_plan):
+    """Read-only: everything the Assign tab's roster grid shows, in one call. Returns
+    {'slots': [{'date_duty', 'date', 'duty', 'holiday'}] (date_duty.csv order),
+     'members': {id_member: {'name': short, 'full': full name}} (active doctors),
+     'manual': {date_duty: id_member} (assign_manual.csv),
+     'availability': {date_duty: {id_member: 0/1/2}} or {} before "Collect",
+     'assign': {date_duty: (id_member or None, status)} or {} before "Assign",
+     'counts': [{'id_member', 'name', 'cnt', 'duties'}] or [],
+     'warnings': [str] (target deviations, close duties, unfilled slots)}.
+    Raises if date_duty.csv is missing (the survey for this month hasn't been made yet)."""
+    services = get_services(config, SCOPE_DRIVE_FORMS)
+    dp = prep_drive_paths(config, services, year_plan, month_plan, prefix_dir='asgn', make_data_dir=False)
+    l_name = {f['name'] for f in list_folder_files(services.drive, dp.id_month)}
+
+    d_date_duty = read_csv(services.drive, dp.id_month, 'date_duty.csv')
+    slots = [{'date_duty': r['date_duty'], 'date': int(r['date']), 'duty': r['duty'], 'holiday': bool(r['holiday'])}
+             for _, r in d_date_duty.iterrows()]
+
+    d_member = read_member(dp.service_drive, dp.service_sheets, dp.id_config, year_plan, month_plan)
+    d_member = d_member.loc[d_member['active'] == True]
+    members = {int(r['id_member']): {'name': r['name_jpn'], 'full': r['name_jpn_full']} for _, r in d_member.iterrows()}
+
+    manual = {}
+    if 'assign_manual.csv' in l_name:
+        d_manual = read_csv(services.drive, dp.id_month, 'assign_manual.csv')
+        manual = {r['date_duty']: int(r['id_member']) for _, r in d_manual.loc[~d_manual['id_member'].isna()].iterrows()}
+
+    availability = {}
+    if 'availability.csv' in l_name:
+        d_av = read_member_matrix_csv(services.drive, dp.id_month, 'availability.csv')
+        availability = {dd: {int(i): int(v) for i, v in row.items() if not pd.isna(v)} for dd, row in d_av.iterrows()}
+
+    assign, counts, warnings = {}, [], []
+    if 'assign_date_duty.csv' in l_name:
+        d_assign = read_csv(services.drive, dp.id_month, 'assign_date_duty.csv')
+        for _, r in d_assign.iterrows():
+            assign[r['date_duty']] = (None if pd.isna(r['id_member']) else int(r['id_member']), r['status'])
+        l_skipped = [dd for dd, (i, status) in assign.items() if status == 'skipped']
+        if l_skipped:
+            warnings.append('担当者を決められなかった枠: ' + ', '.join(l_skipped))
+        if 'assign_member.csv' in l_name:
+            d_cnt = read_csv(services.drive, dp.id_month, 'assign_member.csv')
+            for _, r in d_cnt.iterrows():
+                if int(r['id_member']) in members:
+                    counts.append({'id_member': int(r['id_member']), 'name': r['name_jpn'],
+                                   'cnt': 0 if pd.isna(r['cnt_all']) else int(r['cnt_all']),
+                                   'duties': '' if pd.isna(r['duty_all']) else str(r['duty_all'])})
+        if 'deviation_summary.csv' in l_name:
+            d_dev = read_csv(services.drive, dp.id_month, 'deviation_summary.csv')
+            dict_class_jpn = {'ampm': '平日日直', 'daynight_tot': '日当直計', 'night_em': '救急当直', 'night_wd': '平日当直',
+                              'daynight_hd': '休日日当直', 'oc_tot': 'オンコール計', 'oc_day': '日直OC', 'oc_night': '当直OC', 'ect': 'ECT'}
+            for _, r in d_dev.iterrows():
+                label = r['name_jpn'] + ' ' + dict_class_jpn.get(r['class_duty'], r['class_duty'])
+                hard, exact = int(r['deviation_hard']), int(r['deviation_exact'])
+                if hard > 0:
+                    warnings.append('{}: 上限を {} 回超えています'.format(label, hard))
+                elif hard < 0:
+                    warnings.append('{}: 下限に {} 回足りません'.format(label, -hard))
+                elif exact:
+                    warnings.append('{}: 目標回数より {} 回{}'.format(label, abs(exact), '多い' if exact > 0 else '少ない'))
+        if 'closeduty.csv' in l_name:
+            d_close = read_csv(services.drive, dp.id_month, 'closeduty.csv')
+            for name, d in d_close.groupby('name_jpn', sort=False):
+                warnings.append('{}: 間隔の近い担当 {}'.format(name, ', '.join(d['date_duty'])))
+    return {'slots': slots, 'members': members, 'manual': manual, 'availability': availability,
+            'assign': assign, 'counts': counts, 'warnings': warnings}
 
 
 def write_manual_assign(config, year_plan, month_plan, l_manual):

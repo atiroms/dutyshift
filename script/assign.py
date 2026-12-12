@@ -10,6 +10,7 @@ from script.helper import (
 )
 from script.drive_io import get_services, prep_drive_paths, read_csv, write_csv, read_member_matrix_csv, SCOPE_DRIVE_FORMS
 from script.parameter import dict_score_classes
+from script.progress import mark_progress
 
 
 # What build_assign_model returns. `objective` is the real (fairness) objective expression, held
@@ -595,6 +596,7 @@ def optimize_count_and_assign(config, year_plan, month_plan, year_start, month_s
         print('Candidate replacement:')
         print_candidate_replacement(services.drive, dp.id_month, dict_class_duty, d_deviation_summary, d_assign_date_duty, d_assign_member, d_closeduty)
         print()
+        mark_progress(services.drive, dp.id_month, 'assigned')
         print('Done')
 
         return d_assign, d_assign_date_print, d_assign_member, d_deviation, d_score_print, d_closeduty, d_deviation_summary, d_assign_date_duty

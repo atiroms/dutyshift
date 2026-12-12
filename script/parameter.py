@@ -14,6 +14,9 @@ year_start, month_start = 2026, 4
 dict_duty_info = {'duty':     ['ect', 'am', 'pm', 'day', 'ocday', 'night', 'emnight', 'ocnight'],
                   'order':    [0, 1, 2, 3, 4, 5, 6, 7],
                   'duty_jpn': ['ECT当番', '午前日直', '午後日直', '日直', '日直OC', '当直', '救急当直', '当直OC'],
+                  # Compact label for the web-app survey's calendar cells (script/webform.py),
+                  # where a full duty_jpn label doesn't fit a phone-width day cell.
+                  'duty_short': ['ECT', '午前', '午後', '日直', '日OC', '当直', '救急', '当OC'],
                   'start':    ['07:30', '08:30', '12:30', '08:30', '08:30', '17:15', '17:15', '17:15'],
                   'end':      ['11:00', '12:30', '17:15', '17:15', '17:15', '32:30', '32:30', '32:30']}
 

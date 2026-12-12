@@ -1,9 +1,17 @@
 /.vscode/
 /__pycache__/
 /script/__pycache__/
+/gas/__pycache__/
 .DS_Store
 
 # Per-machine local config (OAuth credential/token file locations) -- never versioned.
 # Copy config.local.example.json to config.local.json and fill in your local paths.
 /config.local.json
 /config/
+# gas/preview.py output, and clasp's per-user script binding
+/gas/preview.html
+/.clasp.json
+/gas/.clasp.json
+
+# Local-only working files with personal data (e.g. the department's weekly schedule) -- never versioned.
+/local/

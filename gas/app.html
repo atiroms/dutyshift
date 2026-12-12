@@ -1,0 +1,453 @@
+<script>
+(function () {
+  'use strict';
+
+  var MARK = { 0: '×', 1: '○', 2: '◎' };
+  var WORD = { 0: '不可', 1: '可', 2: '希望' };
+  var DOW = ['月', '火', '水', '木', '金', '土', '日'];
+
+  // The month on screen. Replaced wholesale by init() when switching months.
+  var P = null;        // payload from the server (gas/Code.gs::buildPayload_)
+  var state = null;    // the doctor's answer being edited
+  var initial = {};    // "<date>_<duty>" -> 0/1: the starting value from the registered weekly schedule
+  var dayByDate = {};
+  var NEXT = { 1: 0, 0: 2, 2: 1 };  // each tap: ○ -> × -> ◎ -> ○ ...
+  var sending = false;
+
+  function isCode(v) { return v === 0 || v === 1 || v === 2; }
+  function $(id) { return document.getElementById(id); }
+  function el(tag, cls, text) {
+    var node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text != null) node.textContent = text;
+    return node;
+  }
+  function each(nodes, fn) { Array.prototype.forEach.call(nodes, fn); }
+
+  /* ================================================================ init */
+
+  function init(payload) {
+    P = payload;
+    document.title = P.title;
+    var prev = P.previous || {};
+    state = {
+      avail: {},                  // "<date>_<duty>" -> 0/1/2
+      designation: typeof prev.designation === 'boolean' ? prev.designation : null,
+      assign_twice: typeof prev.assign_twice === 'boolean' ? prev.assign_twice : null,
+      submittedAt: prev.submitted_at || null,
+      dirty: false,
+    };
+    var unavailable = {};
+    (P.initial_unavailable || []).forEach(function (key) { unavailable[key] = true; });
+    initial = {};
+    dayByDate = {};
+    P.days.forEach(function (day) {
+      dayByDate[day.date] = day;
+      day.duties.forEach(function (duty) {
+        var key = day.date + '_' + duty;
+        initial[key] = unavailable[key] ? 0 : 1;
+        state.avail[key] = isCode(prev.availability && prev.availability[key]) ? prev.availability[key] : initial[key];
+      });
+    });
+
+    document.body.classList.toggle('readonly', !P.editable);
+    $('request').value = prev.request || '';
+    $('request').readOnly = !P.editable;
+    $('btn-submit').textContent = state.submittedAt ? '再提出する' : '提出する';
+
+    renderMonths();
+    renderHeader();
+    renderBasic();
+    renderLegend();
+    renderCalendar();
+  }
+
+  function markClass(base, v) {
+    return base + ' mark ' + (isCode(v) ? 'v' + v : 'unset');
+  }
+
+  /* ================================================================ months */
+
+  function renderMonths() {
+    var nav = $('months');
+    nav.innerHTML = '';
+    nav.hidden = P.months.length <= 1;
+    P.months.forEach(function (m) {
+      var btn = el('button', null, Number(m.ym.slice(0, 4)) + '年' + Number(m.ym.slice(4)) + '月');
+      btn.type = 'button';
+      btn.setAttribute('aria-current', String(m.ym === P.ym));
+      if (m.editable) btn.appendChild(el('span', 'open', '受付中'));
+      btn.onclick = function () { switchMonth(m.ym); };
+      nav.appendChild(btn);
+    });
+  }
+
+  function switchMonth(ym) {
+    if (ym === P.ym || sending) return;
+    if (state.dirty && !window.confirm('未提出の変更があります。破棄して月を切り替えますか？')) return;
+    document.body.classList.add('loading');
+    google.script.run
+      .withSuccessHandler(function (payload) {
+        document.body.classList.remove('loading');
+        init(payload);
+        window.scrollTo(0, 0);
+      })
+      .withFailureHandler(function (err) {
+        document.body.classList.remove('loading');
+        toast((err && err.message) || '読み込みに失敗しました。', true);
+      })
+      .getPayload(P.token, ym);
+  }
+
+  /* ================================================================ header */
+
+  function renderHeader() {
+    $('h-title').textContent = P.title;
+    $('h-name').textContent = P.name;
+    $('h-desc').textContent = P.description || '';
+    $('h-desc').hidden = !P.editable;
+    $('h-deadline').textContent = P.deadline ? '締切 ' + P.deadline : '締切 未設定';
+    $('h-deadline').hidden = !P.editable;
+    $('h-closed').hidden = P.editable;
+    $('h-noanswer').hidden = P.editable || !!state.submittedAt;
+    document.title = P.title;
+    renderStatus();
+  }
+
+  function formatTime(iso) {
+    var d = new Date(iso);
+    function pad(n) { return (n < 10 ? '0' : '') + n; }
+    return (d.getMonth() + 1) + '/' + d.getDate() + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+  }
+
+  function renderStatus() {
+    var pill = $('h-status');
+    if (state.dirty && state.submittedAt) {
+      pill.className = 'pill dirty';
+      pill.textContent = '変更あり（未提出）';
+    } else if (state.submittedAt) {
+      pill.className = 'pill done';
+      pill.textContent = '提出済み ' + formatTime(state.submittedAt);
+    } else {
+      pill.className = 'pill';
+      pill.textContent = '未提出';
+    }
+  }
+
+  function markDirty() {
+    state.dirty = true;
+    renderStatus();
+  }
+
+  /* ================================================================ basic info */
+
+  function renderBasic() {
+    $('sec-basic').hidden = !(P.ask_designation || P.ask_assign_twice);
+    $('f-designation').hidden = !P.ask_designation;
+    $('f-assign-twice').hidden = !P.ask_assign_twice;
+    each(document.querySelectorAll('.seg'), function (seg) {
+      var field = seg.getAttribute('data-field');
+      seg.parentNode.classList.remove('invalid');
+      each(seg.querySelectorAll('button'), function (btn) {
+        var value = btn.getAttribute('data-value') === 'true';
+        btn.setAttribute('aria-checked', String(state[field] === value));
+        btn.onclick = function () {
+          if (!P.editable) return;
+          state[field] = value;
+          markDirty();
+          renderBasic();
+        };
+      });
+    });
+  }
+
+  /* ================================================================ calendar */
+
+  function renderLegend() {
+    var legend = $('legend');
+    legend.innerHTML = '';
+    [0, 1, 2].forEach(function (v) {
+      var item = el('span', 'item');
+      item.appendChild(el('span', 'mark v' + v, MARK[v]));
+      item.appendChild(document.createTextNode(WORD[v]));
+      legend.appendChild(item);
+    });
+    var ovr = el('span', 'item');
+    ovr.appendChild(el('span', 'ovr-dot'));
+    ovr.appendChild(document.createTextNode('はじめの状態から変更'));
+    legend.appendChild(ovr);
+    var abbr = el('span', 'item');
+    abbr.textContent = P.duties.map(function (d) {
+      return P.duty_short[d] === P.duty_labels[d] ? null : P.duty_short[d] + '＝' + P.duty_labels[d];
+    }).filter(Boolean).join('　');
+    if (abbr.textContent) legend.appendChild(abbr);
+  }
+
+  function renderCalendar() {
+    var cal = $('calendar');
+    cal.innerHTML = '';
+    DOW.forEach(function (name, wday) { cal.appendChild(el('div', 'dow w' + wday, name)); });
+    if (P.days.length > 0) {
+      for (var i = 0; i < P.days[0].wday; i++) cal.appendChild(el('div', 'day blank'));
+    }
+
+    P.days.forEach(function (day) {
+      var cls = 'day w' + day.wday + (day.holiday ? ' holiday' : '') + (day.holiday_wday ? ' holiday-wday' : '');
+      var cell = el('div', cls);
+      var num = el('button', 'day-num');
+      num.type = 'button';
+      num.appendChild(document.createTextNode(String(day.date)));
+      if (day.holiday_wday) num.appendChild(el('span', 'tag', '祝'));
+      num.onclick = function () { paintDay(day); };
+      cell.appendChild(num);
+
+      day.duties.forEach(function (duty) {
+        var key = day.date + '_' + duty;
+        var v = state.avail[key];
+        var chip = el('button', markClass('chip', v) + (v !== initial[key] ? ' ovr' : ''));
+        chip.type = 'button';
+        chip.setAttribute('data-key', key);
+        chip.setAttribute('aria-label', day.label + ' ' + P.duty_labels[duty] + ': ' + (isCode(v) ? WORD[v] : '未入力'));
+        chip.appendChild(el('span', 'lb', P.duty_short[duty]));
+        chip.appendChild(el('span', 'mk', isCode(v) ? MARK[v] : '?'));
+        cell.appendChild(chip);
+      });
+      cal.appendChild(cell);
+    });
+    renderSummary();
+  }
+
+  function nextValue(v) { return isCode(v) ? NEXT[v] : 1; }
+
+  function setAvail(key, v) {
+    if (state.avail[key] === v) return false;
+    state.avail[key] = v;
+    return true;
+  }
+
+  /** Tapping a date steps the whole day: every slot gets the value after its first slot's. */
+  function paintDay(day) {
+    if (!P.editable || day.duties.length === 0) return;
+    var v = nextValue(state.avail[day.date + '_' + day.duties[0]]);
+    var changed = false;
+    day.duties.forEach(function (duty) { changed = setAvail(day.date + '_' + duty, v) || changed; });
+    if (changed) { markDirty(); renderCalendar(); }
+  }
+
+  function renderSummary() {
+    var count = { 0: 0, 1: 0, 2: 0, unset: 0 };
+    Object.keys(state.avail).forEach(function (key) {
+      var v = state.avail[key];
+      if (isCode(v)) count[v]++; else count.unset++;
+    });
+    var summary = $('summary');
+    summary.innerHTML = '';
+    [2, 1, 0].forEach(function (v) {
+      var s = el('span');
+      s.appendChild(document.createTextNode(WORD[v] + ' '));
+      s.appendChild(el('b', null, String(count[v])));
+      summary.appendChild(s);
+    });
+
+    var remaining = $('remaining');
+    if (count.unset > 0) {
+      remaining.className = 'remaining';
+      remaining.textContent = '未入力 ' + count.unset;
+    } else {
+      remaining.className = 'remaining' + (count[2] > 0 ? ' ok' : '');
+      remaining.textContent = '希望 ' + count[2] + ' 枠';
+    }
+  }
+
+  /* ================================================================ reset */
+
+  function changedKeys() {
+    return Object.keys(state.avail).filter(function (k) { return state.avail[k] !== initial[k]; });
+  }
+
+  function onReset() {
+    if (!P.editable) return;
+    var n = changedKeys().length;
+    if (n === 0) { toast('はじめの状態のままです'); return; }
+    openModal('はじめの状態に戻す',
+      '登録されている週間スケジュールどおりの状態に戻します。変更した ' + n + ' 枠（◎ を含む）が元に戻ります。',
+      'はじめの状態に戻す',
+      function (choice) {
+        if (choice !== 'ok') return;
+        Object.keys(initial).forEach(function (k) { state.avail[k] = initial[k]; });
+        markDirty();
+        renderCalendar();
+        toast(n + ' 枠を元に戻しました');
+      });
+  }
+
+
+  /* ================================================================ painting input */
+
+  // Each tap steps one cell ○ -> × -> ◎ -> ○. With a mouse, press-and-drag steps the first
+  // cell and gives every other cell the pointer crosses that same value.
+  var dragValue = null;   // non-null while a mouse drag is in progress
+
+  function keyOf(target) {
+    var cell = target && target.closest ? target.closest('[data-key]') : null;
+    return cell ? cell.getAttribute('data-key') : null;
+  }
+
+  function stepCell(key) {
+    var v = nextValue(state.avail[key]);
+    setAvail(key, v);
+    markDirty();
+    renderCalendar();
+    return v;
+  }
+
+  function bindPainting(container) {
+    container.addEventListener('click', function (e) {
+      if (!P.editable || (e.detail !== 0 && dragValue !== null)) return; // handled by the drag
+      var key = keyOf(e.target);
+      if (key) stepCell(key); // touch, keyboard
+    });
+    container.addEventListener('pointerdown', function (e) {
+      if (!P.editable || e.pointerType !== 'mouse' || e.button !== 0) return;
+      var key = keyOf(e.target);
+      if (!key) return;
+      e.preventDefault();
+      dragValue = stepCell(key);
+    });
+    container.addEventListener('pointerover', function (e) {
+      if (dragValue === null) return;
+      var key = keyOf(e.target);
+      if (key && setAvail(key, dragValue)) { markDirty(); renderCalendar(); }
+    });
+  }
+  window.addEventListener('pointerup', function () {
+    // Let the click that follows this pointerup see the drag and skip itself.
+    setTimeout(function () { dragValue = null; }, 0);
+  });
+
+  /* ================================================================ toast / modal */
+
+  var toastTimer = null;
+  function toast(message, isError) {
+    var t = $('toast');
+    t.textContent = message;
+    t.className = 'toast show' + (isError ? ' error' : '');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { t.className = 'toast' + (isError ? ' error' : ''); }, 3200);
+  }
+
+  function openModal(title, text, okLabel, onChoice) {
+    var modal = $('modal');
+    $('modal-title').textContent = title;
+    $('modal-text').textContent = text;
+    $('modal-ok').textContent = okLabel;
+    modal.hidden = false;
+    each(modal.querySelectorAll('[data-choice]'), function (btn) {
+      btn.onclick = function () {
+        modal.hidden = true;
+        onChoice(btn.getAttribute('data-choice'));
+      };
+    });
+  }
+
+  /* ================================================================ submit */
+
+  function collectAnswer() {
+    return {
+      availability: state.avail,
+      overridden: changedKeys(),
+      designation: P.ask_designation ? state.designation : null,
+      assign_twice: P.ask_assign_twice ? state.assign_twice : null,
+      request: $('request').value,
+    };
+  }
+
+  function validate() {
+    if (P.ask_designation && state.designation === null) {
+      $('f-designation').classList.add('invalid');
+      $('f-designation').scrollIntoView({ behavior: 'smooth', block: 'center' });
+      return '指定医の有無を選択してください';
+    }
+    if (P.ask_assign_twice && state.assign_twice === null) {
+      $('f-assign-twice').classList.add('invalid');
+      $('f-assign-twice').scrollIntoView({ behavior: 'smooth', block: 'center' });
+      return '月2回ご担当の可否を選択してください';
+    }
+    var missing = Object.keys(state.avail).filter(function (k) { return !isCode(state.avail[k]); });
+    if (missing.length > 0) {
+      var chips = missing.map(function (k) { return document.querySelector('.chip[data-key="' + k + '"]'); });
+      chips.forEach(function (c) { if (c) { c.classList.remove('flash'); void c.offsetWidth; c.classList.add('flash'); } });
+      if (chips[0]) chips[0].scrollIntoView({ behavior: 'smooth', block: 'center' });
+      return '未入力の枠が ' + missing.length + ' 件あります（点線の枠）';
+    }
+    return null;
+  }
+
+  function onSubmit() {
+    if (sending || !P.editable) return;
+    var error = validate();
+    if (error) { toast(error, true); return; }
+    var btn = $('btn-submit');
+    var ym = P.ym;
+    sending = true;
+    btn.disabled = true;
+    btn.textContent = '送信中…';
+    google.script.run
+      .withSuccessHandler(function (res) {
+        sending = false;
+        btn.disabled = false;
+        btn.textContent = '再提出する';
+        if (P.ym !== ym) return;
+        state.submittedAt = res.submitted_at;
+        state.dirty = false;
+        renderStatus();
+        toast('提出しました。受付中は何度でも修正できます。');
+      })
+      .withFailureHandler(function (err) {
+        sending = false;
+        btn.disabled = false;
+        btn.textContent = state.submittedAt ? '再提出する' : '提出する';
+        toast((err && err.message) || '送信に失敗しました。通信環境をご確認ください。', true);
+      })
+      .submitResponse(ym, P.token, collectAnswer());
+  }
+
+  /* ================================================================ start */
+
+  bindPainting($('calendar'));
+  $('request').addEventListener('input', function () { if (P.editable) markDirty(); });
+  $('btn-reset').onclick = onReset;
+  $('btn-submit').onclick = onSubmit;
+  window.addEventListener('beforeunload', function (e) {
+    if (state && state.dirty) { e.preventDefault(); e.returnValue = ''; }
+  });
+
+  // Served by Apps Script (doGet), the payload comes embedded in the page. As the static page
+  // (gas/build_page.py), it is fetched for the doctor's token in the page's own URL.
+  function boot() {
+    var embedded = $('payload').textContent.trim();
+    if (embedded) { init(JSON.parse(embedded)); return; }
+    var params = new URLSearchParams(window.location.search);
+    var token = params.get('t');
+    if (!token) { fatal('URL が正しくありません。お送りしたメールのリンクから開いてください。'); return; }
+    document.body.classList.add('booting');
+    google.script.run
+      .withSuccessHandler(function (payload) {
+        document.body.classList.remove('booting');
+        init(payload);
+      })
+      .withFailureHandler(function (err) {
+        fatal((err && err.message) || '読み込みに失敗しました。時間をおいて再度お試しください。');
+      })
+      .getPayload(token, params.get('ym') || '');
+  }
+
+  function fatal(message) {
+    document.body.classList.remove('booting');
+    document.body.classList.add('fatal');
+    $('fatal-text').textContent = message;
+  }
+
+  boot();
+})();
+</script>
