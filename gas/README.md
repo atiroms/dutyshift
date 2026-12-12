@@ -9,13 +9,19 @@ mark the days they'd like as 希望 (◎), and submit. Only the newest published
 and only until the 回答状況 tab closes it. Earlier months stay viewable, read-only.
 
 No server: Google hosts the script, and it talks to the Python side only through Drive files
-(see the header of `Code.gs` and `script/webform.py`).
+(see the header of `Code.gs` and `script/webform.py`). Doctors open a static copy of the page
+hosted on GitHub Pages (`web/index.html`, built by `build_page.py`). It fetches its data from
+the script, which works as a JSON API (`doPost`). The script can also serve the page itself
+(`doGet`, `<url_webapp>?t=<token>`), but a doctor signed in to several Google accounts can't open
+that: Google rewrites the address to `.../macros/u/1/s/...` and shows "現在、ファイルを開くことが
+できません". The static page calls the script without cookies, so it isn't affected.
 
 | File | Role |
 |---|---|
-| `Code.gs` | `doGet` (serves one doctor's page), `getPayload` (month switcher), `submitResponse` (validates and saves an answer). |
+| `Code.gs` | `doPost` (JSON API for the static page: `payload` / `submit`), `doGet` (serves the page itself, for links sent before the static page), `getPayload` (one doctor's month), `submitResponse` (validates and saves an answer). |
 | `index.html` / `style.html` / `app.html` | The page: markup, CSS, and client JS. |
 | `appsscript.json` | Manifest: runs as the deploying user, accessible to anyone with the link. |
+| `build_page.py` | Builds the static page, `web/index.html`, pointed at `url_webapp` (`python gas/build_page.py`). |
 | `preview.py` | Renders the page locally with sample data, for design work (`python gas/preview.py`). |
 
 ## One-time setup
@@ -34,14 +40,27 @@ Do this with the same Google account that owns the `dutyshift` Drive folder.
    Then approve the Drive permission prompt. If you see "Google hasn't verified this app",
    click **Advanced** → **Go to ... (unsafe)**. This is your own script.
 5. Copy the deployment's **Web app URL** (ends in `/exec`) into `dutyshift/config/config.json`
-   on Drive as `"url_webapp"`.
+   on Drive as `"url_webapp"`. Use the address exactly as the deployment dialog shows it, with
+   no `/u/<n>/` in it.
+6. Build the static page with `python gas/build_page.py`. It reads `url_webapp` from Drive and
+   writes `web/index.html`.
+7. Publish it on GitHub Pages: in the repository's **Settings** → **Pages**, set *Source* to
+   **GitHub Actions**. Then merge `web/index.html` into `main`, and the workflow
+   `.github/workflows/pages.yml` deploys it. It also runs from the Actions tab
+   (*Publish survey page* → *Run workflow*). The page is at `https://<user>.github.io/<repo>/`.
+   It holds no data and no token, only the `/exec` URL it calls.
+8. Put that page address into `config.json` as `"url_page"` (e.g.
+   `"https://atiroms.github.io/dutyshift/"`). From then on, every link Ask and the reminder put
+   in an email is `<url_page>?t=<token>`. Without `url_page`, links fall back to
+   `<url_webapp>?t=<token>`. A token works with either address, so links already sent keep working.
 
 If `dutyshift` is not a top-level folder in My Drive, set the Script Property
 `DUTYSHIFT_FOLDER_ID` (Project Settings → Script Properties) to its folder id.
 
 ## Updating the code
 
-After changing the files here, paste them into the editor again, then go to **Deploy** →
+After changing the HTML files, re-run `python gas/build_page.py` and publish `web/` again (step 7
+above). After changing any file, paste it into the editor again, then go to **Deploy** →
 **Manage deployments** → ✏️ → Version: **New version** → **Deploy**. Editing the existing
 deployment keeps the same `/exec` URL. A **New deployment** would create a different URL, and
 every link already mailed out would break.
@@ -57,7 +76,7 @@ from the editor as above.
    `webform_links.csv` (every doctor's URL, for re-sending by hand). It also registers the
    month in `dutyshift/config/webform_index.json`, which makes it the month open for answers
    and closes the earlier ones. Finally it drafts one email per doctor. The `announce` template
-   may use `{name}` in addition to `{button}`/`{deadline}`. A doctor's URL (`<url_webapp>?t=<token>`)
+   may use `{name}` in addition to `{button}`/`{deadline}`. A doctor's URL (`<url_page>?t=<token>`)
    is issued the first time they appear and never changes after that.
    Before running it, update the `weekly` tab if anyone's regular schedule changed. One row per
    doctor: `id_member`, `氏名`, `職名`, then `月AM`, `月PM`, `月当直`, …, `日当直`. A cell is blank

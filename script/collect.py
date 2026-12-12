@@ -13,7 +13,7 @@ from script.drive_io import (
 from script.progress import format_local
 from script.form import form_filename
 from script.webform import (
-    read_webform_spec, read_webform_responses, read_webform_tokens, draft_personal_emails, member_url, norm_id_member,
+    read_webform_spec, read_webform_responses, read_webform_tokens, draft_personal_emails, member_url, norm_id_member, survey_base_url,
     set_webform_closed, FILENAME_INDEX,
 )
 
@@ -165,7 +165,7 @@ def draft_reminder(config, year_plan, month_plan, dict_jpnday):
     id_template = dp.cache.get_or_create(services.drive, 'dutyshift/template')
 
     if spec_webform is not None:
-        url_webapp = load_drive_config(services.drive, dp.id_config).get('url_webapp')
+        url_base = survey_base_url(load_drive_config(services.drive, dp.id_config))
         dict_token = read_webform_tokens(services.drive, dp.id_config)
         d_missing['token'] = d_missing['id_member'].map(norm_id_member).map(dict_token)
         l_name_no_url = d_missing.loc[d_missing['token'].isna(), 'name_jpn_full'].tolist()
@@ -173,7 +173,7 @@ def draft_reminder(config, year_plan, month_plan, dict_jpnday):
             print('[WARNING] No survey URL was issued to (re-run "Ask" to issue one):', ', '.join(l_name_no_url))
         d_missing = d_missing.loc[~d_missing['token'].isna(), :].copy()
         d_missing['name'] = d_missing['name_jpn_full']
-        d_missing['url'] = [member_url(url_webapp, token) for token in d_missing['token']]
+        d_missing['url'] = [member_url(url_base, token) for token in d_missing['token']]
         draft_personal_emails(services, id_template, 'reminder', d_missing, str_deadline)
     else:
         l_mail_missing = [m for m in d_missing['email'].tolist() if isinstance(m, str) and m]

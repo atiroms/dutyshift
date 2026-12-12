@@ -17,8 +17,16 @@
  *                                 written here on every submission (latest answer only), plus
  *                                 one timestamped copy per submission in .../history/.
  *
- * A doctor's URL is <this web app's /exec URL>?t=<token>, the same every month; &ym=<yyyymm>
- * picks a month (default: the newest one they are part of). The token is the only credential:
+ * Two ways in, the same data behind both:
+ *   - doPost: a JSON API ({action: 'payload'|'submit', ...}) for the static answer page
+ *     (gas/build_page.py, hosted on GitHub Pages). That page calls it with fetch and no cookies,
+ *     so it works for a doctor signed in to several Google accounts -- opening /exec directly in
+ *     a browser then gets rewritten to .../macros/u/1/s/... and fails ("ファイルを開くことが
+ *     できません").
+ *   - doGet: serves the page itself (index/style/app.html), for links sent as
+ *     <this web app's /exec URL>?t=<token> before the static page existed.
+ * Either way a doctor's URL is <page>?t=<token>, the same every month; &ym=<yyyymm> picks a month
+ * (default: the newest one they are part of). The token is the only credential:
  * it selects the doctor, and this script only ever sends a doctor their own data -- never other
  * doctors' names, tokens or answers.
  */
@@ -51,11 +59,40 @@ function doGet(e) {
   }
 }
 
-/** Called from the page via google.script.run. Returns {submitted_at}. */
+/** The static page's API (gas/build_page.py). Body: a JSON string, sent as text/plain so the
+ * browser makes no CORS preflight -- {action: 'payload', t, ym?} or {action: 'submit', t, ym,
+ * answer}. Always answers 200 with {ok: true, result} or {ok: false, error: <message to show>}. */
+function doPost(e) {
+  let body;
+  try {
+    body = JSON.parse((e && e.postData && e.postData.contents) || '');
+  } catch (err) {
+    body = null;
+  }
+  if (!body || typeof body !== 'object') return json_({ ok: false, error: '不正なリクエストです。' });
+  try {
+    if (body.action === 'payload') {
+      return json_({ ok: true, result: getPayload(body.t, body.ym) });
+    }
+    if (body.action === 'submit') {
+      return json_({ ok: true, result: submitResponse(String(body.ym || ''), body.t, body.answer) });
+    }
+    return json_({ ok: false, error: '不正なリクエストです。' });
+  } catch (err) {
+    // getPayload/submitResponse only ever throw a message meant for the doctor.
+    return json_({ ok: false, error: (err && err.message) || 'エラーが発生しました。' });
+  }
+}
+
+function json_(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
+}
+
+/** Called from the page via google.script.run (or doPost). Returns {submitted_at}. */
 function submitResponse(ym, token, answer) {
   const lock = LockService.getScriptLock();
-  lock.waitLock(20000);
   try {
+    lock.waitLock(20000);
     const ctx = loadContext_(token, ym);
     if (ctx.ym !== ym || !ctx.editable) throw userError_('この月の受付は終了しています。');
     const clean = validateAnswer_(ctx, answer);
@@ -83,7 +120,8 @@ function submitResponse(ym, token, answer) {
   }
 }
 
-/** Called from the page's month switcher. Returns the same payload doGet embeds. */
+/** Called from the page on load (static page) and by its month switcher. Returns the same
+ * payload doGet embeds. */
 function getPayload(token, ym) {
   try {
     return buildPayload_(loadContext_(token, ym));

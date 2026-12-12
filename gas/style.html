@@ -52,6 +52,17 @@
     background: #eef2f7; color: #374151; font-size: 14px;
   }
   .loading .page { opacity: .45; pointer-events: none; transition: opacity .15s; }
+
+  /* first load of the static page (gas/build_page.py), and a page that can't load at all */
+  .boot-msg, .fatal-box { display: none; }
+  .booting .boot-msg { display: block; margin: 96px 0 0; text-align: center; color: var(--muted); }
+  .fatal .fatal-box {
+    display: block; max-width: 480px; margin: 48px auto 0; background: var(--card);
+    border-radius: var(--radius); padding: 28px; box-shadow: 0 1px 3px rgba(0,0,0,.08);
+  }
+  .fatal-box h1 { font-size: 18px; margin: 0 0 12px; }
+  .fatal-box p { margin: 0; }
+  .booting .page, .booting .dock, .fatal .page, .fatal .dock { display: none; }
   .hero h1 { margin: 2px 0 6px; font-size: 22px; line-height: 1.35; }
   .who { margin: 0 0 10px; font-size: 16px; }
   .who span { font-weight: 600; }

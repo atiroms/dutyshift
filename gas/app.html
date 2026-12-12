@@ -28,6 +28,7 @@
 
   function init(payload) {
     P = payload;
+    document.title = P.title;
     var prev = P.previous || {};
     state = {
       avail: {},                  // "<date>_<duty>" -> 0/1/2
@@ -420,6 +421,33 @@
   window.addEventListener('beforeunload', function (e) {
     if (state && state.dirty) { e.preventDefault(); e.returnValue = ''; }
   });
-  init(JSON.parse(document.getElementById('payload').textContent));
+
+  // Served by Apps Script (doGet), the payload comes embedded in the page. As the static page
+  // (gas/build_page.py), it is fetched for the doctor's token in the page's own URL.
+  function boot() {
+    var embedded = $('payload').textContent.trim();
+    if (embedded) { init(JSON.parse(embedded)); return; }
+    var params = new URLSearchParams(window.location.search);
+    var token = params.get('t');
+    if (!token) { fatal('URL が正しくありません。お送りしたメールのリンクから開いてください。'); return; }
+    document.body.classList.add('booting');
+    google.script.run
+      .withSuccessHandler(function (payload) {
+        document.body.classList.remove('booting');
+        init(payload);
+      })
+      .withFailureHandler(function (err) {
+        fatal((err && err.message) || '読み込みに失敗しました。時間をおいて再度お試しください。');
+      })
+      .getPayload(token, params.get('ym') || '');
+  }
+
+  function fatal(message) {
+    document.body.classList.remove('booting');
+    document.body.classList.add('fatal');
+    $('fatal-text').textContent = message;
+  }
+
+  boot();
 })();
 </script>

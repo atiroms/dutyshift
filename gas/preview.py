@@ -11,7 +11,7 @@ console, and the month switcher swaps between the two sample months.
 The page data is built by the same code "Ask" uses (script/webform.py::build_webform_spec);
 the one-doctor slice mirrors gas/Code.gs::buildPayload_.
 """
-import argparse, datetime, json, os, re, sys, types
+import argparse, datetime, json, os, sys, types
 
 DIR_GAS = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(DIR_GAS))
@@ -24,6 +24,7 @@ from script.parameter import (
     dict_score_duty, dict_class_duty, l_day_ect, day_em, l_week_em, l_form_section,
 )
 from script.webform import build_webform_spec, norm_id_member
+from build_page import assemble  # gas/ is on sys.path: this file's own folder
 
 # A made-up registered weekly schedule, in read_weekly_schedule's shape: (wday, slot) -> 'all' or
 # the weeks of the month (1-5) it applies to.
@@ -139,16 +140,10 @@ def main():
     payload_prev['previous'] = sample_previous(payload_prev)
     payloads = {ym: payload, ym_prev: payload_prev}
 
-    def read(name):
-        with open(os.path.join(DIR_GAS, name + '.html'), encoding='utf-8') as f:
-            return f.read()
-
-    html = read('index')
-    html = re.sub(r"<\?!= include_\('(\w+)'\); \?>", lambda m: read(m.group(1)), html)
-    html = html.replace('<?!= payloadJson ?>', json.dumps(payload, ensure_ascii=False).replace('<', '\\u003c'))
-    mock = MOCK_RUN % json.dumps(payloads, ensure_ascii=False).replace('<', '\\u003c')
-    html = html.replace('<script type="application/json" id="payload">', mock + '<script type="application/json" id="payload">', 1)
-    html = html.replace('<meta charset="utf-8">', '<meta charset="utf-8">\n  <meta name="viewport" content="width=device-width, initial-scale=1">', 1)
+    html = assemble(
+        payload_json=json.dumps(payload, ensure_ascii=False).replace('<', '\\u003c'),
+        before_payload=MOCK_RUN % json.dumps(payloads, ensure_ascii=False).replace('<', '\\u003c'),
+        head_extra='<meta name="viewport" content="width=device-width, initial-scale=1">')
     with open(args.out, 'w', encoding='utf-8') as f:
         f.write(html)
     print('Wrote', args.out)
