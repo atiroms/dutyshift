@@ -23,8 +23,10 @@ A cell is blank (available), "×" (unavailable every week), or "×第1,3" (unava
 and 3rd such weekday of the month only). Weekday holidays ignore it. Doctors don't see it; they
 only see, and correct, the calendar it pre-fills.
 
-A doctor's URL is <url_webapp>?t=<token> (url_webapp: the deployed web app's /exec URL in
-dutyshift/config/config.json). A token never changes once issued; to revoke one (e.g. a leaked
+A doctor's URL is <url_page>?t=<token>: url_page is the static answer page (gas/build_page.py,
+hosted on GitHub Pages) that calls the web app as a JSON API; without url_page in
+dutyshift/config/config.json it falls back to <url_webapp>?t=<token>, the deployed web app's own
+/exec URL serving the page itself (see survey_base_url). A token never changes once issued; to revoke one (e.g. a leaked
 link), delete that doctor's entry from webform_index.json's "members" and re-run "Ask" -- they get
 a new token, and so a new URL.
 """
@@ -67,8 +69,22 @@ def norm_id_member(id_member):
     return str(id_member)
 
 
-def member_url(url_webapp, token):
-    return f'{url_webapp}?t={token}'
+def survey_base_url(dict_config):
+    """The address doctors' links point at, from config.json: `url_page` (the static answer page,
+    e.g. on GitHub Pages -- see gas/build_page.py) if set, else the web app's own `url_webapp`.
+    Opening url_webapp directly fails for a doctor signed in to several Google accounts (Google
+    rewrites it to .../macros/u/1/s/... and shows "ファイルを開くことができません"); the static page
+    calls it without cookies instead, so it doesn't."""
+    url = dict_config.get('url_page') or dict_config.get('url_webapp')
+    if not url:
+        raise KeyError(
+            "dutyshift/config/config.json has no 'url_webapp' -- deploy the web app in gas/ "
+            "(see gas/README.md) and put its /exec URL there.")
+    return url
+
+
+def member_url(url_base, token):
+    return f'{url_base}?t={token}'
 
 
 def parse_weekly_cell(value):
@@ -278,7 +294,7 @@ def set_webform_closed(service_drive, id_config, year_plan, month_plan, closed):
     return True
 
 
-def publish_webform(services, dp, url_webapp, year_plan, month_plan, d_cal, d_cal_duty, d_member, str_deadline):
+def publish_webform(services, dp, url_base, year_plan, month_plan, d_cal, d_cal_duty, d_member, str_deadline):
     """Write this month's webform.json, register the month (and any new doctor's token) in
     webform_index.json -- which also makes it the month open for answers -- and write
     webform_links.csv, an owner-side list of every doctor's URL (e.g. for re-sending one by
@@ -298,7 +314,7 @@ def publish_webform(services, dp, url_webapp, year_plan, month_plan, d_cal, d_ca
     dict_email = dict(zip(d_member['id_member'].map(norm_id_member), d_member['email']))
     d_link = pd.DataFrame([
         {'id_member': m['id_member'], 'name': m['name'], 'email': dict_email.get(m['id_member']),
-         'url': member_url(url_webapp, dict_token[m['id_member']])}
+         'url': member_url(url_base, dict_token[m['id_member']])}
         for m in spec['members']])
     for id_folder in dp.l_id_write:
         write_csv(services.drive, id_folder, 'webform_links.csv', d_link, index=False)

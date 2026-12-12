@@ -15,7 +15,7 @@ from script.parameter import (
 from script.drive_io import (
     get_services, prep_drive_paths, write_csv, find_file_id, list_gsheet_tabs, SCOPE_DRIVE_FORMS_GMAIL, n_retry_api,
 )
-from script.webform import publish_webform, read_webform_spec, draft_personal_emails
+from script.webform import publish_webform, read_webform_spec, draft_personal_emails, survey_base_url
 
 # Grid column choices, shared by every availability grid this module creates (weekly-pattern,
 # holiday, and per-date-override grids alike) -- matches what script/collect.py parses
@@ -112,12 +112,8 @@ def prepare_form(config, year_plan, month_plan, l_holiday, l_date_ect_cancel, l_
     if mode == 'webapp':
         if find_file_id(services.drive, dp.id_month, form_filename(year_plan, month_plan)):
             print('[WARNING] A Google Form for this month also exists -- delete it, or "Collect" will refuse to guess which survey to read.')
-        url_webapp = load_drive_config(services.drive, id_config).get('url_webapp')
-        if not url_webapp:
-            raise KeyError(
-                "dutyshift/config/config.json has no 'url_webapp' -- deploy the web app in gas/ "
-                "(see gas/README.md) and put its /exec URL there.")
-        _, d_link = publish_webform(services, dp, url_webapp, year_plan, month_plan,
+        url_base = survey_base_url(load_drive_config(services.drive, id_config))
+        _, d_link = publish_webform(services, dp, url_base, year_plan, month_plan,
                                     d_cal, d_cal_duty, d_member, str_deadline)
     else:
         if read_webform_spec(services.drive, dp.id_month) is not None:

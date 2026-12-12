@@ -86,7 +86,12 @@ asks for confirmation first (`_confirm`):
    URL per doctor for good, the page has a month switcher — plus every published month; only the
    newest is open for answers, and only until it's closed, earlier ones are read-only) for the
    Google Apps Script web app in `gas/` (deployed once by hand, its
-   `/exec` URL in `config.json`'s `url_webapp` — see `gas/README.md`), plus `webform_links.csv`,
+   `/exec` URL in `config.json`'s `url_webapp` — see `gas/README.md`). Doctors' links point at a
+   static copy of the page on GitHub Pages (`config.json`'s `url_page`; `web/index.html`, built
+   by `gas/build_page.py` and deployed by `.github/workflows/pages.yml`). That page calls the
+   script's JSON API (`doPost`) without cookies, because opening `/exec` directly breaks for
+   anyone signed in to several Google accounts (`/u/1/`). `script/webform.py::survey_base_url`
+   picks `url_page`, falling back to `url_webapp`. Ask also writes `webform_links.csv`,
    and drafts one personal email per doctor carrying their own URL
    (`script/webform.py`). **Google Form**: creates the availability Google Form
    (every question built from scratch via `forms.batchUpdate`, but the form file itself is a
@@ -195,7 +200,7 @@ old `lp_root`). Nothing under the Drive `dutyshift` folder is version-controlled
 | `script/assign.py` | The Stage-2 assignment MILP (`build_assign_model`/`optimize_assign`) and orchestration (`optimize_count_and_assign`), including elastic infeasibility recovery. |
 | `script/form.py` | Builds the monthly availability survey: web app (via `script/webform.py`) or Google Form. |
 | `script/webform.py` | Web-app survey's Python side: builds/publishes `webform.json`, drafts personal emails, reads `webform_response/*.json`. |
-| `gas/` | The web app itself (Google Apps Script: `Code.gs` + `index`/`style`/`app.html`), deployed by hand; `gas/preview.py` renders it locally with sample data. See `gas/README.md`. |
+| `gas/` | The web app itself (Google Apps Script: `Code.gs` + `index`/`style`/`app.html`), deployed by hand; `gas/build_page.py` builds the static page `web/index.html` doctors open (GitHub Pages); `gas/preview.py` renders it locally with sample data. See `gas/README.md`. |
 | `script/collect.py` | Survey answers: status table, reminder drafts, close/reopen, and collecting them into an availability matrix. |
 | `script/notify.py` | Creates the assignment Google Sheet, drafts drop-in/fixed notification emails, and publishes/diffs the schedule against Google Calendar events. |
 | `script/replace.py` | Shift-swap request handling (both the current and the next month). |
@@ -217,7 +222,7 @@ old `lp_root`). Nothing under the Drive `dutyshift` folder is version-controlled
 - **Drive folder layout**: `dutyshift/config/member` (roster, a native Google Sheet with one
   tab per month, `member_<yyyymm>`, plus a `weekly` tab — each doctor's regular weekly
   unavailability, cells blank / `×` / `×第1,3`, read by `script/webform.py::read_weekly_schedule`); `dutyshift/config/config.json` (`id_template_form`,
-  `id_calendar`, `l_email_extra_fixed`, `url_replace_form`, `url_webapp` — read fresh from Drive by
+  `id_calendar`, `l_email_extra_fixed`, `url_replace_form`, `url_webapp`, `url_page` — read fresh from Drive by
   `script/helper.py::load_drive_config` on every call and edited directly on Drive, no code
   change needed); `dutyshift/config/webform_index.json` (web-app survey: permanent per-doctor
   tokens and the published months — written by "Ask", see `script/webform.py`);
