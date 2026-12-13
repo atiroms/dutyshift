@@ -4,16 +4,17 @@ Guidance for Claude Code when working in this repository.
 
 ## What this project is
 
-`dutyshift` automates the monthly build of an on-call duty roster for hospital doctors: it
-creates a Google Form to collect doctor availability, solves a two-stage mixed-integer linear
-program (PuLP/CBC) to decide who works which shift, publishes the result to a shared Google
-Calendar, and handles post-publication shift-swap requests. It's operated once a month via
-`python main.py`, not a deployed service; that entry point opens a `PyQt5` desktop window with
-one combined panel — common parameters on top, one `Tab` per pipeline stage below — rather than
-hand-edited code across multiple cells.
+`dutyshift` automates the monthly build of an on-call duty roster for hospital doctors. It
+collects doctor availability through a survey: a web app with one personal page per doctor (the
+default) or a Google Form. It then solves a two-stage mixed-integer linear program (PuLP/CBC) to
+decide who works which shift, publishes the result to a shared Google Calendar, and handles
+post-publication shift-swap requests. It's operated once a month via `python main.py`, not a
+deployed service. That entry point opens a `PyQt5` desktop window: the target month and a
+progress panel on top, one tab per pipeline stage below.
 
-For a full deep-dive (data model, MILP formulation, module-by-module walkthrough, known issues),
-see [docs/PROJECT_OVERVIEW.md](docs/PROJECT_OVERVIEW.md).
+For a deep-dive (each tab in detail, the survey web app's architecture and security model, data
+model, MILP formulation, Drive layout and CSV conventions, known issues), see
+[docs/PROJECT_OVERVIEW.md](docs/PROJECT_OVERVIEW.md). Keep it in step when behaviour changes.
 
 ## Scope: ignore `arch/`, `refs/`, and `test/`
 
@@ -26,24 +27,31 @@ expected to keep `test/` in sync.
 
 ## Tech stack
 
-Pure Python. Dependencies are pinned in `requirements.txt` (`pip install -r requirements.txt`)
+Python, plus the survey web app's Google Apps Script and HTML/JS in `gas/` (see the `gas/`
+bullet below). Python dependencies are pinned in `requirements.txt` (`pip install -r requirements.txt`)
 — pinned to the versions this codebase is developed and tested against (Python 3.8.13); re-pin
 deliberately, don't let installs silently drift. Core libraries actually imported by the code:
 - `pulp`, `ortoolpy` — the MILP optimizer (PuLP modeling + CBC solver)
 - `jpholiday` — Japanese national-holiday lookup, used only to default the "Ask"
-  tab's Holidays calendar. Pinned to `0.1.10` (not the current `1.0.x` line, which requires
+  tab's Holidays calendar (and by `gas/preview.py`'s sample data). Pinned to `0.1.10` (not the current `1.0.x` line, which requires
   Python 3.9+ and breaks import on this codebase's pinned Python 3.8.13).
 - `pandas`, `numpy` — all data handling
 - `google-api-python-client`, `google-auth-oauthlib` — Google Forms/Drive/Calendar/Sheets/Gmail
-  APIs. Drive is also the **data store**: doctor roster, per-month CSVs, and the Google Form
-  itself all live in a `dutyshift` Drive folder, accessed directly via the API
+  APIs. Drive is also the **data store**: doctor roster, per-month CSVs and JSON files, and the
+  survey itself all live in a `dutyshift` Drive folder, accessed directly via the API
   (`script/drive_io.py`) — there is no local file mirror. Sheets is used to read the doctor
-  roster `config/member` (a native Google Sheet with one tab per month) and to duplicate a tab
+  roster `config/member` (a native Google Sheet with one tab per month, plus the `weekly` tab)
+  and to duplicate a tab
   within it without disturbing its other tabs/formatting (`script/drive_io.py::read_gsheet`/
   `copy_gsheet_tab`). Gmail is used only to create **drafts** (never sent) of the pipeline's four
-  notification emails — see `script/form.py::prepare_form`, `script/collect.py::
-  collect_availability`, and `script/notify.py::draft_dropin_notification`/
-  `draft_fixed_notification`.
+  notification emails: survey announcement, reminder, provisional roster and final roster. See
+  `script/form.py::prepare_form`, `script/collect.py::draft_reminder` (with the web app, both
+  draft one personal email per doctor via `script/webform.py::draft_personal_emails`), and
+  `script/notify.py::draft_dropin_notification`/`draft_fixed_notification`.
+- Survey web app (`gas/`, no Python dependency): Google Apps Script (`Code.gs`), deployed by
+  hand, serves as a JSON API. Doctors open a static copy of its page on GitHub Pages
+  (`web/index.html`, built by `gas/build_page.py`, deployed by `.github/workflows/pages.yml` on
+  a push to `main`). The script and Python share only Drive files. See `gas/README.md`.
 - `PyQt5` — the GUI layer (`script/gui.py`), a plain desktop app with no notebook/kernel
   involved. Every pipeline call (Google API round-trips, the MILP solve) can take a while, so
   each button click runs its work on a background `QThread` (`_Worker`/`_run_async` in
@@ -145,7 +153,9 @@ asks for confirmation first (`_confirm`):
    changes (below). Re-running after the provisional roster went out asks first, since it
    rebuilds the roster and drops swaps applied since.
 5. **通知・公開 (Notify)** — four steps: `script/notify.py::create_assignment_sheet`
-   (the human-readable "調整結果" Google Sheet, overwritten in place, same link);
+   (the human-readable "調整結果" Google Sheet `assignment_<yyyymm>`: same file and link every
+   time, each run adds a roster tab `ver.<yyyymmdd>` (`_2`, `_3`, … on the same day) rather than
+   touching one that may have been hand-edited, and overwrites the computed `score` tab);
    `draft_dropin_notification` (drafts, never sends, the provisional-roster email linking to that
    sheet, wording from `dutyshift/template/dropin.json`); calendar — `preview_calendar` (read-only
    diff against the events already there) shown in a confirmation dialog, then `update_calendar`
@@ -195,12 +205,13 @@ old `lp_root`). Nothing under the Drive `dutyshift` folder is version-controlled
 | `script/progress.py` | Where a month stands (`month_status`, for the progress panel) and the per-month `progress.json` record (`mark_progress`). |
 | `script/roster.py` | The 名簿 step: create the month's roster tab and check it before the survey. |
 | `script/drive_io.py` | Google Drive-backed data I/O layer: OAuth credential caching/reuse (`get_credentials`/`get_services`), Drive folder resolution/creation, `read_csv`/`write_csv`/`read_gsheet`/`read_json`/`write_json`/`get_file_web_link`/`list_month_folders`, and `prep_drive_paths` (replaces the old local-path resolver `prep_dirs`). No pipeline logic. |
-| `script/parameter.py` | Fixed config: duty types, scoring weights, per-title duty eligibility, `str_email_button_html` (shared notification-email button styling). Edited rarely. Google resource IDs (`id_template_form`, `dict_itemid_form`, `id_calendar`) and every notification email's wording live on Drive instead — see `script/helper.py::load_drive_config`/`load_email_template` and the Drive folder layout bullet below. |
-| `script/helper.py` | Shared building blocks: calendar prep, roster loading/parsing, `load_drive_config`/`load_email_template` (Drive-backed config/email-template loaders, read fresh on every call), the Stage-1 count-optimization MILP (`optimize_count`), result extraction/CSV export (all via `script/drive_io.py`). |
+| `script/parameter.py` | Fixed config: duty types, scoring weights, per-title duty eligibility, `str_email_button_html` (shared notification-email button styling). Edited rarely. Google resource IDs and URLs (`id_template_form`, `id_calendar`, `url_webapp`, `url_page`, …) and every notification email's wording live on Drive instead — see `script/helper.py::load_drive_config`/`load_email_template` and the Drive folder layout bullet below. |
+| `script/helper.py` | Shared building blocks: calendar prep, roster loading/parsing (`read_member`, `ensure_member_sheet`), `load_drive_config`/`load_email_template` (Drive-backed config/email-template loaders, read fresh on every call), the Stage-1 count-optimization MILP (`optimize_count`), `make_solver`, the 割当 grid's data (`load_assign_view`) and pins (`write_manual_assign`), result extraction/CSV export (all via `script/drive_io.py`). |
 | `script/assign.py` | The Stage-2 assignment MILP (`build_assign_model`/`optimize_assign`) and orchestration (`optimize_count_and_assign`), including elastic infeasibility recovery. |
 | `script/form.py` | Builds the monthly availability survey: web app (via `script/webform.py`) or Google Form. |
-| `script/webform.py` | Web-app survey's Python side: builds/publishes `webform.json`, drafts personal emails, reads `webform_response/*.json`. |
+| `script/webform.py` | Web-app survey's Python side: reads the `weekly` tab, builds/publishes `webform.json`, keeps `webform_index.json` (tokens, months, `closed_at`), picks the link address (`survey_base_url`), drafts personal emails, reads `webform_response/*.json`. |
 | `gas/` | The web app itself (Google Apps Script: `Code.gs` + `index`/`style`/`app.html`), deployed by hand; `gas/build_page.py` builds the static page `web/index.html` doctors open (GitHub Pages); `gas/preview.py` renders it locally with sample data. See `gas/README.md`. |
+| `web/index.html` | Generated by `gas/build_page.py`, committed, and published to GitHub Pages by `.github/workflows/pages.yml`. Don't edit by hand. |
 | `script/collect.py` | Survey answers: status table, reminder drafts, close/reopen, and collecting them into an availability matrix. |
 | `script/notify.py` | Creates the assignment Google Sheet, drafts drop-in/fixed notification emails, and publishes/diffs the schedule against Google Calendar events. |
 | `script/replace.py` | Shift-swap request handling (both the current and the next month). |
@@ -228,14 +239,25 @@ old `lp_root`). Nothing under the Drive `dutyshift` folder is version-controlled
   tokens and the published months — written by "Ask", see `script/webform.py`);
   `dutyshift/template/<name>.json` (one file
   per notification email — `announce`/`reminder`/`dropin`/`fixed`, each `{subject, body,
-  button_label}` — same seed-on-first-read pattern via `script/helper.py::load_email_template`);
-  `dutyshift/result/<year>/
-  <month, zero-padded>/` (live per-month CSVs + that month's Google Form, e.g.
-  `dutyshift/result/2026/08/`); `.../result/<prefix>_<timestamp>/` nested beneath it (a
-  timestamped snapshot written on every pipeline run, alongside the live copy — the only audit
-  trail this system has). `script/drive_io.py::month_folder_path(year, month)` is the single
+  button_label}` — read fresh via `script/helper.py::load_email_template`; like `config.json`,
+  there is no code-side default or seeding, so a missing file is an error);
+  `dutyshift/result/<year>/<month, zero-padded>/` (e.g. `dutyshift/result/2026/08/`: the live
+  per-month CSVs, the survey — `webform.json` + `webform_response/` or the `form_<yyyymm>`
+  Google Form — `deadline.json`, `progress.json`, `solver_params.json`, and the
+  `assignment_<yyyymm>` sheet). Beneath it, `<prefix>_<timestamp>/` folders (`form_`, `clct_`,
+  `asgn_`, `rplc_`) hold a timestamped snapshot from each run of a stage that writes results,
+  alongside the live copy — the only audit trail this system has. `script/drive_io.py::month_folder_path(year, month)` is the single
   source of truth for that path shape and `prep_drive_paths` resolves/creates it — don't
   hand-build Drive paths elsewhere.
+- **Editing `gas/`**: Nothing deploys automatically on the Apps Script side. After changing
+  `Code.gs` or an HTML file, it has to be pasted into the Apps Script editor and deployed by hand
+  as a **new version of the existing deployment**, so the `/exec` URL in `url_webapp` stays the
+  same. After changing `index`/`style`/`app.html`, also re-run `python gas/build_page.py` and
+  commit `web/index.html`; GitHub Pages updates once it reaches `main`. The page runs two ways:
+  served by `doGet` with the payload embedded (old `/exec?t=` links), or static with the payload
+  fetched through `doPost`. `gas/app.html::boot` handles both, so keep both working. The
+  token in the URL is the only credential. The script must only ever return a doctor their own
+  data.
 - `script/parameter.py` holds base data only — no precomputed derived globals. Views that used
   to live there as `dict_duty`/`dict_duty_jpn`/`dict_time_duty`/`l_class_duty`/`dict_score_class`
   are now computed on demand, at the point of use, by shared functions in `script/helper.py`:
@@ -251,4 +273,6 @@ old `lp_root`). Nothing under the Drive `dutyshift` folder is version-controlled
 `test/` contains 19 undocumented, ad hoc developer scripts (`test01.py`…`test19.py`) — not an
 automated test suite. There is no pytest/unittest setup and no test command to run. Treat
 changes to the optimizer as needing manual verification (re-run the relevant GUI panel against
-real or sample data) rather than assuming test coverage exists.
+real or sample data) rather than assuming test coverage exists. For the survey page,
+`python gas/preview.py` renders it with sample data and stubbed server calls (no Google account
+needed), and `gas/build_page.py --api <url>` can point the static page at a local mock.
