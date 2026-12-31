@@ -21,6 +21,7 @@ that: Google rewrites the address to `.../macros/u/1/s/...` and shows "現在、
 |---|---|
 | `Code.gs` | `doPost` (JSON API for the static page: `payload` / `submit` / `swap` / `swap_cancel`), `doGet` (serves the page itself, for links sent before the static page), `getPayload` (one doctor's month), `submitResponse` (validates and saves an answer), `submitSwap` / `cancelSwap` (swap requests). |
 | `index.html` / `style.html` / `app.html` | The page: markup, CSS, and client JS. |
+| `art.html` | The header's twelve monthly pictures (inline SVG, one `<symbol>` per month). |
 | `appsscript.json` | Manifest: runs as the deploying user, accessible to anyone with the link. |
 | `build_page.py` | Builds the static page, `web/index.html`, pointed at `url_webapp` (`python gas/build_page.py`). |
 | `preview.py` | Renders the page locally with sample data, for design work (`python gas/preview.py`). |
@@ -32,7 +33,7 @@ Do this with the same Google account that owns the `dutyshift` Drive folder.
 1. Open <https://script.google.com>, **New project**, and name it (e.g. `dutyshift-webform`).
 2. **Project Settings** → enable *Show "appsscript.json" manifest file in editor*.
 3. Recreate the files in the editor with the contents from this folder: `Code.gs` (replace the
-   default `コード.gs`/`Code.gs`), the HTML files `index`, `style` and `app` (**+** → HTML; the
+   default `コード.gs`/`Code.gs`), the HTML files `index`, `style`, `art` and `app` (**+** → HTML; the
    editor adds `.html` itself), and `appsscript.json`.
 4. **Deploy** → **New deployment** → type **Web app**:
    - Execute as: **Me**

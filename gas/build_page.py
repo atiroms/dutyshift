@@ -1,6 +1,6 @@
 """Build the static answer page, web/index.html, for hosting on GitHub Pages.
 
-It's the same page the web app serves (index/style/app.html, inlined), minus the embedded
+It's the same page the web app serves (index/style/art/app.html, inlined), minus the embedded
 payload: on load it reads the doctor's token from its own URL (?t=<token>[&ym=<yyyymm>]) and asks
 the web app for the data, through gas/Code.gs::doPost. Those calls go out with no cookies, so a
 doctor signed in to several Google accounts doesn't hit the .../macros/u/1/s/... error that
@@ -10,7 +10,7 @@ only the /exec URL it calls.
     python gas/build_page.py                  # /exec URL from Drive's config.json url_webapp
     python gas/build_page.py --api https://script.google.com/macros/s/.../exec
 
-Re-run it after changing gas/index.html, style.html or app.html, then publish web/ (see
+Re-run it after changing gas/index.html, style.html, art.html or app.html, then publish web/ (see
 gas/README.md). Doctors' links point here once config.json has "url_page" set to the page's
 address (script/webform.py::survey_base_url).
 """
@@ -60,9 +60,15 @@ SHIM = """<script>
 </script>
 """
 
+# The icons are web/*.png, drawn by tools/app_icon.py. No web manifest on purpose: its start_url
+# would replace the doctor's own ?t=<token> link when the page is added to a home screen.
 HEAD_EXTRA = """<meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
   <meta name="robots" content="noindex, nofollow">
+  <meta name="theme-color" content="#2a72ba">
+  <link rel="icon" type="image/png" sizes="32x32" href="favicon-32.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
   <title>当直希望調査</title>"""
 
 

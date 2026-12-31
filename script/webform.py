@@ -226,7 +226,6 @@ def build_webform_spec(year_plan, month_plan, d_cal, d_cal_duty, d_member, str_d
         'year': int(year_plan),
         'month': int(month_plan),
         'title': f'{year_plan}年{month_plan}月 当直希望調査',
-        'description': 'なるべく「不可」を少なくしていただくようにお願いします',
         'deadline': str_deadline,
         'created_at': datetime.datetime.now().isoformat(timespec='seconds'),
         'duty_labels': {duty: dict_jpn[duty] for duty in dict_jpn},

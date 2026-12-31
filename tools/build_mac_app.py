@@ -19,44 +19,12 @@ import sys
 import tempfile
 from pathlib import Path
 
+from app_icon import draw_icon  # tools/ is on sys.path: this file's own folder
+
 NAME = 'dutyshift'
 BUNDLE_ID = 'local.dutyshift'
 DIR_TOOLS = Path(__file__).resolve().parent
 DIR_REPO = DIR_TOOLS.parent
-
-
-def draw_icon(size):
-    """Calendar page with a few shifts filled in, on macOS's rounded-square icon grid."""
-    from PyQt5.QtCore import QRectF, Qt
-    from PyQt5.QtGui import QColor, QImage, QLinearGradient, QPainter
-
-    image = QImage(size, size, QImage.Format_ARGB32)
-    image.fill(Qt.transparent)
-    p = QPainter(image)
-    p.setRenderHint(QPainter.Antialiasing)
-    p.scale(size / 1024, size / 1024)
-    p.setPen(Qt.NoPen)
-
-    gradient = QLinearGradient(0, 100, 0, 924)
-    gradient.setColorAt(0, QColor('#3b8fd9'))
-    gradient.setColorAt(1, QColor('#1f5fa8'))
-    p.setBrush(gradient)
-    p.drawRoundedRect(QRectF(100, 100, 824, 824), 185, 185)
-
-    p.setBrush(QColor('#ffffff'))
-    p.drawRoundedRect(QRectF(252, 272, 520, 500), 48, 48)
-    for x in (372, 612):
-        p.drawRoundedRect(QRectF(x, 216, 40, 110), 20, 20)
-    p.setBrush(QColor('#1f5fa8'))
-    p.drawRect(QRectF(252, 372, 520, 16))
-
-    filled = {(0, 1): '#f2994a', (1, 3): '#3b8fd9', (2, 0): '#3b8fd9', (2, 2): '#f2994a'}
-    for row in range(3):
-        for col in range(4):
-            p.setBrush(QColor(filled.get((row, col), '#dde5ee')))
-            p.drawRoundedRect(QRectF(300 + col * 112, 432 + row * 104, 88, 80), 16, 16)
-    p.end()
-    return image
 
 
 def build_icon(path_icns):

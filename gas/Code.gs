@@ -29,7 +29,7 @@
  *     so it works for a doctor signed in to several Google accounts -- opening /exec directly in
  *     a browser then gets rewritten to .../macros/u/1/s/... and fails ("ファイルを開くことが
  *     できません").
- *   - doGet: serves the page itself (index/style/app.html), for links sent as
+ *   - doGet: serves the page itself (index/style/art/app.html), for links sent as
  *     <this web app's /exec URL>?t=<token> before the static page existed.
  * Either way a doctor's URL is <page>?t=<token>, the same every month; &ym=<yyyymm> picks a month
  * (default: the newest one they are part of). The token is the only credential:
@@ -297,7 +297,6 @@ function buildPayload_(ctx) {
     year: spec.year,
     month: spec.month,
     title: spec.title,
-    description: spec.description,
     deadline: spec.deadline,
     name: ctx.member.name,
     duties: ctx.duties,

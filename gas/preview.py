@@ -82,7 +82,7 @@ def build_payload(spec, idx_section, previous, editable, months):
         'editable': editable,
         'months': months,
         'year': spec['year'], 'month': spec['month'],
-        'title': spec['title'], 'description': spec['description'], 'deadline': spec['deadline'],
+        'title': spec['title'], 'deadline': spec['deadline'],
         'name': member['name'],
         'duties': member['duties'],
         'duty_labels': {d: spec['duty_labels'][d] for d in member['duties']},
