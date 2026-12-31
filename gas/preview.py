@@ -84,13 +84,13 @@ def build_payload(spec, idx_section, previous, editable, months):
         'year': spec['year'], 'month': spec['month'],
         'title': spec['title'], 'description': spec['description'], 'deadline': spec['deadline'],
         'name': member['name'],
-        'duties': section['duties'],
-        'duty_labels': {d: spec['duty_labels'][d] for d in section['duties']},
-        'duty_short': {d: spec['duty_short'][d] for d in section['duties']},
+        'duties': member['duties'],
+        'duty_labels': {d: spec['duty_labels'][d] for d in member['duties']},
+        'duty_short': {d: spec['duty_short'][d] for d in member['duties']},
         'initial_unavailable': member['unavailable'],
         'ask_designation': section['ask_designation'],
         'ask_assign_twice': section['ask_assign_twice'],
-        'days': [dict(day, duties=[d for d in day['duties'] if d in section['duties']]) for day in spec['days']],
+        'days': [dict(day, duties=[d for d in day['duties'] if d in member['duties']]) for day in spec['days']],
         'previous': previous,
         'swap': None,
     }
@@ -152,7 +152,7 @@ def sample_spec(year, month, today):
                                    year, month, dict_score_duty, dict_class_duty)
     d_cal_duty = pd.concat([
         pd.DataFrame({'date': d_cal.loc[d_cal[duty] == True, 'date'], 'duty': duty})
-        for duty in ['am', 'pm', 'day', 'ocday', 'night', 'emnight', 'ocnight']])
+        for duty in ['ect', 'am', 'pm', 'day', 'ocday', 'night', 'emnight', 'ocnight']])
 
     titles = [titles[0] for _, titles in l_form_section]
     d_member = pd.DataFrame({
@@ -160,6 +160,7 @@ def sample_spec(year, month, today):
         'name_jpn_full': ['見本 太郎'] * len(titles),
         'title_short': titles,
         'active': True,
+        'ect_subleader': [title in ('assist_leader', 'assist_subleader', 'limtermclin') for title in titles],
         'email': None,
     })
     deadline = today + datetime.timedelta(days=7)

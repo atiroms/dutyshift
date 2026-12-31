@@ -70,7 +70,7 @@ from script.assign import optimize_count_and_assign
 from script.notify import (
     update_calendar, preview_calendar, create_assignment_sheet, draft_dropin_notification, draft_fixed_notification,
 )
-from script.replace import read_replacement_requests, check_replacement, check_pairing, replace_assignment
+from script.replace import read_replacement_requests, check_replacement, check_swap_rules, replace_assignment
 from script.swap import publish_swap
 
 
@@ -1537,13 +1537,13 @@ def build_replace_panel(state):
 
         # The table's on-call notes assume every row is applied: judge again for the ones picked.
         def warn():
-            return [w for (y, m), d_subset in dict_subset.items() for w in check_pairing(state.config, y, m, d_subset)]
+            return [w for (y, m), d_subset in dict_subset.items() for w in check_swap_rules(state.config, y, m, d_subset)]
         _run_async(state, output, warn, lambda l_warning: confirm_apply(dict_subset, l_warning), status)
 
     def confirm_apply(dict_subset, l_warning):
         text = '次の交代を適用します。\n\n' + '\n'.join(
             '・{}：{} 件'.format(_ym_label(y, m), len(d)) for (y, m), d in dict_subset.items()) + \
-            ('\n\n【オンコールの確認が必要です】\n' + '\n'.join('・' + w for w in l_warning) if l_warning else '') + \
+            ('\n\n【確認が必要です】\n' + '\n'.join('・' + w for w in l_warning) if l_warning else '') + \
             '\n\n適用後、調整結果シートを更新します。カレンダーに公開済みの月は、変更内容を確認してから公開します。'
         if not _confirm(state, '交代の適用', text, '適用する'):
             return

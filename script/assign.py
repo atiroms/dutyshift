@@ -6,8 +6,9 @@ from ortoolpy import addvars, addbinvars
 from script.helper import (
     prep_member2, optimize_count, prep_assign_previous, skip_date_duty, extract_assignment,
     convert_assignment, extract_closeduty, print_candidate_replacement,
-    class_duty_names, score_class_table, make_solver, warn_if_not_proven_optimal,
+    class_duty_names, score_class_table, make_solver, warn_if_not_proven_optimal, load_drive_config,
 )
+from script.ect_leader import read_ect_leaders, print_ect_leaders
 from script.drive_io import get_services, prep_drive_paths, read_csv, write_csv, read_member_matrix_csv, SCOPE_DRIVE_FORMS
 from script.parameter import dict_score_classes
 from script.progress import mark_progress
@@ -45,8 +46,10 @@ def build_assign_model(d_date_duty, l_member, d_assign_manual, d_availability, d
                        d_lim_hard, d_lim_exact, type_limit, d_info, d_assign_previous,
                        dict_closeduty, d_cal, ll_avoid_adjacent,
                        c_assign_suboptimal, c_cnt_deviation, c_cnt_limit, c_closeduty,
-                       elastic=False):
+                       dict_ect_leader, elastic=False):
     """Build (but do not solve) the Stage-2 assignment MILP.
+
+    dict_ect_leader: script/ect_leader.py::read_ect_leaders's result for the month's ECT days.
 
     elastic=True additionally gives every must-fill duty slot an "unassigned" binary, letting the
     model express "this slot cannot be filled by anyone" instead of simply being infeasible. Used
@@ -77,14 +80,14 @@ def build_assign_model(d_date_duty, l_member, d_assign_manual, d_availability, d
     ###############################################################################
     # Applied before the availability bounds below so that _forbid_assignment can recognise a
     # manually-pinned variable and keep the resulting contradiction well-formed.
-    l_date_duty_manual = []
+    dict_manual = {}
     for i_date_duty in d_assign_manual.loc[~d_assign_manual['id_member'].isna(), :].index.to_list():
         date_duty = d_assign_manual.loc[i_date_duty, 'date_duty']
         id_member = d_assign_manual.loc[i_date_duty, 'id_member']
         if date_duty in set_date_duty:
             var = dv_assign.loc[date_duty, id_member]
             var.lowBound, var.upBound = 1, 1
-            l_date_duty_manual.append(date_duty)
+            dict_manual[date_duty] = id_member
 
 
     ###############################################################################
@@ -281,10 +284,18 @@ def build_assign_model(d_date_duty, l_member, d_assign_manual, d_availability, d
 
     def _is_manual_override(l_date_duty_cont):
         """Whether 2+ of a group's date_duty's are themselves manually designated
-        (assign_manual.csv). A deliberate manual override between two manually-fixed slots should
-        not be second-guessed by a closeness/adjacency rule. A single manual slot paired with an
-        open one is unaffected -- the rule still keeps other members away from being close to it."""
-        return sum(date_duty in l_date_duty_manual for date_duty in l_date_duty_cont) >= 2
+        (assign_manual.csv). The closeness rules (N continuous days) are then lifted for the whole
+        group: a stretch the operator is filling by hand, e.g. the New Year holidays, is typically
+        one with too few doctors to keep the interval. ll_avoid_adjacent is stricter, see
+        _cnt_allowed_adjacent."""
+        return sum(date_duty in dict_manual for date_duty in l_date_duty_cont) >= 2
+
+    def _cnt_allowed_adjacent(l_date_duty_cont, l_date_duty_cont_previous, member):
+        """How many duties of one ll_avoid_adjacent group this member may hold: 1, unless the
+        operator pinned 2+ of them to this very member. That allows exactly the pinned slots, for
+        that member only -- pins of two different doctors lift nothing."""
+        n_pinned = sum(dict_manual.get(date_duty) == member for date_duty in l_date_duty_cont)
+        return n_pinned + sum(d_assign_previous.loc[l_date_duty_cont_previous, member]) if n_pinned >= 2 else 1
 
     # Hard limit of closeness (avoid violence)
     for closeduty in dict_closeduty.keys():
@@ -340,28 +351,25 @@ def build_assign_model(d_date_duty, l_member, d_assign_manual, d_availability, d
             l_date_duty_cont = [date_duty for date_duty in l_avoid if date_duty in set_date_duty]
             l_date_duty_cont_previous = [date_duty for date_duty in l_avoid if date_duty in d_assign_previous.index]
 
-            if _is_manual_override(l_date_duty_cont):
-                continue
-
             if (len(l_date_duty_cont) + len(l_date_duty_cont_previous)) >= 2:
                 for member in l_member:
                     prob_assign += (lpSum(dv_assign.loc[l_date_duty_cont, member]) +\
-                                    sum(d_assign_previous.loc[l_date_duty_cont_previous, member]) <= 1)
+                                    sum(d_assign_previous.loc[l_date_duty_cont_previous, member])
+                                    <= _cnt_allowed_adjacent(l_date_duty_cont, l_date_duty_cont_previous, member))
 
     ###############################################################################
     # Avoid ECT from the leader's team
     ###############################################################################
     l_date_ect = d_date_duty.loc[d_date_duty['duty'] == 'ect', 'date'].tolist()
     for date in l_date_ect:
-        wday = d_cal.loc[d_cal['date'] == date, 'wday'].to_list()[0]
-        # No ECT leader registered for this weekday means there is no team to exclude. Indexing
-        # [0] unconditionally here used to raise IndexError instead of leaving the slot open.
-        l_team_leader = d_member.loc[d_member['ect_leader'] == int(wday), 'team'].to_list()
-        if len(l_team_leader) == 0 or l_team_leader[0] == '-':
-            continue
-        l_id_member_team = d_member.loc[d_member['team'] == l_team_leader[0], 'id_member'].to_list()
+        team_leader = dict_ect_leader.get(date, {}).get('team')
+        if team_leader is None:
+            continue  # leader unknown, or not in any team
+        l_id_member_team = d_member.loc[d_member['team'] == team_leader, 'id_member'].to_list()
         for id_member in l_id_member_team:
-            if id_member in dv_assign.columns:
+            # A doctor the operator pinned there stays: excluding them would only make the model
+            # infeasible.
+            if id_member in dv_assign.columns and dict_manual.get(str(date) + '_ect') != id_member:
                 _forbid_assignment(prob_assign, dv_assign.loc[str(date) + '_ect', id_member])
 
 
@@ -477,6 +485,12 @@ def optimize_count_and_assign(config, year_plan, month_plan, year_start, month_s
     d_date_duty, d_availability, l_date_duty_unavailable, l_date_duty_unavailable_notoc, l_date_duty_manual_assign, l_date_duty_skip =\
         skip_date_duty(d_date_duty_noskip, d_availability_noskip, d_availability_ratio, d_assign_manual, l_date_duty_skip_manual, True)
 
+    # Who leads ECT each day: their team stays out of that day's ECT duty
+    l_date_ect = d_date_duty.loc[d_date_duty['duty'] == 'ect', 'date'].tolist()
+    dict_ect_leader = read_ect_leaders(services.sheets, load_drive_config(services.drive, dp.id_config),
+                                       year_plan, month_plan, l_date_ect, d_member)
+    print_ect_leaders(dict_ect_leader, year_plan, month_plan)
+
     ###############################################################################
     # Optimize assignment
     ###############################################################################
@@ -488,7 +502,7 @@ def optimize_count_and_assign(config, year_plan, month_plan, year_start, month_s
                                   d_lim_hard, d_lim_exact, type_limit, d_info, d_assign_previous,
                                   dict_closeduty, d_cal, ll_avoid_adjacent,
                                   c_assign_suboptimal, c_cnt_deviation, c_cnt_limit, c_closeduty,
-                                  elastic=elastic)
+                                  dict_ect_leader, elastic=elastic)
 
     model = _build()
     model.prob.solve(solver)

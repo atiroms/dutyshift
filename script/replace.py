@@ -1,11 +1,13 @@
 
+import calendar
 import numpy as np, pandas as pd
 from script.helper import read_form_response, convert_assignment, load_drive_config
 from script.drive_io import (
     get_services, prep_drive_paths, read_csv, write_csv, read_member_matrix_csv, read_member_keyed_csv,
-    resolve_folder_id, SCOPE_DRIVE_FORMS,
+    resolve_folder_id, find_file_id, list_month_folders, month_folder_path, SCOPE_DRIVE_FORMS,
 )
-from script.swap import read_swap_requests, publish_swap, pairing_warnings, utc_now_iso, DICT_DUTY_JPN
+from script.swap import read_swap_requests, publish_swap, pairing_warnings, overlap_warnings, utc_now_iso, DICT_DUTY_JPN
+from script.ect_leader import read_ect_leaders
 from script.progress import mark_progress
 
 
@@ -47,6 +49,40 @@ def read_replacement_requests(config, l_month):
     d_replace = pd.concat(l_frame, ignore_index=True)
     d_replace['timestamp'] = pd.to_datetime(d_replace['timestamp'], utc=True)
     return d_replace.sort_values(by='timestamp', kind='stable').reset_index(drop=True)
+
+
+def _neighbor_roster(services, dp, year_plan, month_plan):
+    """{date_duty: id_member} of the last day of the month before and the 1st of the month after,
+    numbered on from this month (0, and this month's length + 1); whichever have a roster."""
+    n_day = calendar.monthrange(year_plan, month_plan)[1]
+    prev = (year_plan, month_plan - 1) if month_plan > 1 else (year_plan - 1, 12)
+    following = (year_plan, month_plan + 1) if month_plan < 12 else (year_plan + 1, 1)
+    l_folder = list_month_folders(services.drive, dp.id_root)
+    roster = {}
+    for (year, month), date, date_here in [(prev, calendar.monthrange(*prev)[1], 0), (following, 1, n_day + 1)]:
+        if '{}{:02d}'.format(year, month) not in l_folder:
+            continue
+        id_month = resolve_folder_id(services.drive, month_folder_path(year, month))
+        if find_file_id(services.drive, id_month, 'assign_date_duty.csv') is None:
+            continue
+        d = read_csv(services.drive, id_month, 'assign_date_duty.csv')
+        d = d.loc[(d['date'] == date) & ~d['id_member'].isna()]
+        roster.update({'{}_{}'.format(date_here, duty): int(i) for duty, i in zip(d['duty'], d['id_member'])})
+    return roster
+
+
+def _swap_warnings(services, dp, year_plan, month_plan, d_change, d_member, d_assign_date_duty):
+    """{date_duty: text}: what applying d_change does to the on-call pairing, and which of the
+    optimizer's rules it breaks. Only ever a warning: the operator decides."""
+    if len(d_change) == 0:
+        return {}
+    l_date_ect = [int(d) for d in d_change.loc[d_change['duty'] == 'ect', 'date']]
+    dict_ect_leader = read_ect_leaders(services.sheets, load_drive_config(services.drive, dp.id_config), year_plan,
+                                       month_plan, l_date_ect, d_member) if l_date_ect else {}
+    l_dict = [pairing_warnings(d_change, d_member, d_assign_date_duty),
+              overlap_warnings(d_change, d_member, d_assign_date_duty,
+                               _neighbor_roster(services, dp, year_plan, month_plan), dict_ect_leader)]
+    return {dd: '。'.join(d[dd] for d in l_dict if dd in d) for dd in dict.fromkeys(dd for d in l_dict for dd in d)}
 
 
 def check_replacement(config, year_plan, month_plan, d_request=None):
@@ -100,7 +136,8 @@ def check_replacement(config, year_plan, month_plan, d_request=None):
     l_col = L_COL_REQUEST + ['id_member', 'name_jpn', 'name_jpn_src', 'ok', 'note']
     d_replace_checked = pd.DataFrame(l_row, columns=l_col).reset_index(drop=True)
 
-    dict_warning = pairing_warnings(d_replace_checked.loc[d_replace_checked['ok'] == True], d_member, d_assign_date_duty)
+    dict_warning = _swap_warnings(services, dp, year_plan, month_plan,
+                                  d_replace_checked.loc[d_replace_checked['ok'] == True], d_member, d_assign_date_duty)
     for idx, row in d_replace_checked.iterrows():
         warning = dict_warning.get('{}_{}'.format(row['date'], row['duty'])) if row['ok'] else None
         if warning:
@@ -110,13 +147,13 @@ def check_replacement(config, year_plan, month_plan, d_request=None):
     return d_replace_checked
 
 
-def check_pairing(config, year_plan, month_plan, d_replace_checked):
-    """On-call warnings for applying exactly these swaps: ['7/14 当直: ...', ...]."""
+def check_swap_rules(config, year_plan, month_plan, d_replace_checked):
+    """Warnings (on-call pairing, duties too close, ECT当番) for applying exactly these swaps: ['7/14 当直: ...', ...]."""
     services = get_services(config, SCOPE_DRIVE_FORMS)
     dp = prep_drive_paths(config, services, year_plan, month_plan, prefix_dir='', make_data_dir=False)
     d_member = read_csv(services.drive, dp.id_month, 'member.csv')
     d_assign_date_duty = read_csv(services.drive, dp.id_month, 'assign_date_duty.csv')
-    return _format_warnings(month_plan, pairing_warnings(d_replace_checked, d_member, d_assign_date_duty))
+    return _format_warnings(month_plan, _swap_warnings(services, dp, year_plan, month_plan, d_replace_checked, d_member, d_assign_date_duty))
 
 
 def _format_warnings(month_plan, dict_warning):
@@ -144,7 +181,8 @@ def replace_assignment(config, year_plan, month_plan, dict_score_duty, d_replace
     if d_replace_checked is not None:
         if 'ok' in d_replace_checked.columns:
             d_replace_checked = d_replace_checked.loc[d_replace_checked['ok'] == True]
-        for warning in _format_warnings(month_plan, pairing_warnings(d_replace_checked, d_member, d_assign_date_duty)):
+        for warning in _format_warnings(month_plan, _swap_warnings(
+                services, dp, year_plan, month_plan, d_replace_checked, d_member, d_assign_date_duty)):
             print('[注意] ' + warning)
         for id, row in d_replace_checked.iterrows():
             if np.isnan(row['id_member']):

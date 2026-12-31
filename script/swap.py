@@ -17,8 +17,9 @@ for another doctor to take one. The two sides only share Drive files:
 Nothing is applied automatically: the 交代 tab (script/replace.py) shows the requests and the
 operator applies them.
 
-Months surveyed by Google Form have no personal pages; they keep using the standing swap-request
-Google Form (config.json's url_replace_form).
+Nothing links to the old standing swap-request Google Form any more; script/replace.py still reads
+it while config.json has a url_replace_form. Months surveyed by Google Form have no personal pages:
+their emails and calendar send doctors to the operator instead.
 """
 import datetime
 import pandas as pd
@@ -28,9 +29,9 @@ from script.drive_io import (
     check_gdrive_folder, list_folder_files, read_json_by_id, SCOPE_DRIVE_FORMS,
 )
 from script.helper import duty_order, duty_jpn_labels
-from script.parameter import dict_duty_info
+from script.parameter import dict_duty_info, ll_avoid_adjacent
 from script.webform import (
-    FILENAME_INDEX, FILENAME_WEBFORM, norm_id_member, read_webform_tokens, survey_base_url, member_url,
+    FILENAME_INDEX, FILENAME_WEBFORM, norm_id_member,
 )
 
 FILENAME_SWAP = 'swap.json'
@@ -101,6 +102,42 @@ def pairing_warnings(d_change, d_member, d_assign_date_duty):
             dict_warning[f'{date}_{duty}'] = f'指定医が不在になるため、{DICT_DUTY_JPN[pair[1]]}（指定医）が必要です'
         elif problem == 'oc_unneeded':
             dict_warning[f'{date}_{duty}'] = f'{DICT_DUTY_JPN[pair[0]]}が指定医になるため、{DICT_DUTY_JPN[pair[1]]}は不要になります'
+    return dict_warning
+
+
+def overlap_warnings(d_change, d_member, d_assign_date_duty, roster_neighbor=None, dict_ect_leader=None):
+    """Rules script/assign.py keeps that applying all of d_change together would break, other than
+    the on-call pairing: {date_duty: warning text}, keyed by the changed slots. Covers duties too
+    close for one doctor (parameter.py::ll_avoid_adjacent) and who may take ECT当番.
+    roster_neighbor: {date_duty: id_member} of the adjoining months, numbered on from this month
+    (0 = the day before the 1st). dict_ect_leader: script/ect_leader.py::read_ect_leaders."""
+    after = dict(roster_neighbor or {})
+    after.update({dd: _as_id(i) for dd, i in zip(d_assign_date_duty['date_duty'], d_assign_date_duty['id_member'])})
+    l_changed = [(int(date), duty, _as_id(i)) for date, duty, i in zip(d_change['date'], d_change['duty'], d_change['id_member'])]
+    after.update({f'{date}_{duty}': i for date, duty, i in l_changed})
+    set_ect = {int(i) for i, sub in zip(d_member['id_member'], d_member['ect_subleader']) if sub == True}
+    dict_team = {int(i): team for i, team in zip(d_member['id_member'], d_member['team'])}
+
+    dict_warning = {}
+    for date, duty, id_member in l_changed:
+        if id_member is None:
+            continue
+        l_overlap = []
+        for l_avoid in ll_avoid_adjacent:
+            for offset in [o for d, o in l_avoid if d == duty]:
+                for duty_other, offset_other in l_avoid:
+                    diff = offset_other - offset
+                    if (duty_other, diff) != (duty, 0) and after.get(f'{date + diff}_{duty_other}') == id_member:
+                        l_overlap.append({-1: '前日', 0: '同日', 1: '翌日'}[diff] + 'の' + DICT_DUTY_JPN[duty_other])
+        l_text = ['同じ先生が' + '、'.join(dict.fromkeys(l_overlap)) + 'も担当しています'] if l_overlap else []
+        if duty == 'ect':
+            leader = (dict_ect_leader or {}).get(date, {})
+            if id_member not in set_ect:
+                l_text.append('ECT当番の対象ではない先生です')
+            if leader.get('team') and dict_team.get(id_member) == leader['team']:
+                l_text.append('ECTのリーダー（' + leader['name'] + '先生）と同じチームです')
+        if l_text:
+            dict_warning[f'{date}_{duty}'] = '。'.join(l_text)
     return dict_warning
 
 
@@ -229,13 +266,6 @@ def publish_swap(services, dp, year_plan, month_plan, open_page=False, changed_a
 
 def utc_now_iso():
     return datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.000Z')
-
-
-def swap_urls(services, dp, dict_config, year_plan, month_plan):
-    """{id_member: personal URL opening this month's 変更申請 section}."""
-    url_base = survey_base_url(dict_config)
-    return {i: f'{member_url(url_base, token)}&ym={year_plan}{month_plan:02d}#swap'
-            for i, token in read_webform_tokens(services.drive, dp.id_config).items()}
 
 
 ###############################################################################

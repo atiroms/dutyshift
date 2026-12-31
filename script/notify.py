@@ -6,8 +6,7 @@ import pandas as pd, datetime as dt
 from script.helper import read_member, load_drive_config, load_email_template, duty_time_table
 from script.parameter import str_email_button_html, dict_duty_info
 from script.progress import mark_progress
-from script.swap import publish_swap, swap_urls, swap_candidates
-from script.webform import norm_id_member
+from script.swap import publish_swap, swap_candidates
 from script.drive_io import (
     get_services, prep_drive_paths, read_csv, read_member_matrix_csv, ensure_gsheet_tab, next_gsheet_tab_name,
     get_file_web_link,
@@ -200,69 +199,44 @@ def _assignment_sheet_filename(year_plan, month_plan):
     return 'assignment_{:04d}{:02d}'.format(year_plan, month_plan)
 
 
-# Shown instead of the personal 変更申請 button where a personal link can't go: the extra
-# recipients' copy of the final email, and calendar events (which everyone on the calendar sees).
-STR_REPLACE_PERSONAL = '希望調査と同じ、各先生の個人ページの「変更申請」から'
-STR_REPLACE_NO_LINK = '（変更申請は、' + STR_REPLACE_PERSONAL + '行えます）'
+# Where swaps are requested, in words: neither calendar events nor the roster emails carry a link
+# for it (a doctor's page link is personal, and these go to everyone).
+def _replace_guide(is_open_page):
+    """is_open_page: publish_swap's result -- False for a month surveyed by Google Form, whose
+    doctors have no personal page for it."""
+    return '希望調査と同じ、各先生の個人ページの「変更申請」から' if is_open_page else '当直係まで'
 
 
 def _draft_notification(services, dp, name_template, year_plan, month_plan, url_sheet, l_email_extra=(), **dict_format):
-    """Draft (never send) one roster email from dutyshift/template/<name_template>.json to every
-    active doctor. {button} links to the assignment sheet, {button_replace} to where swaps are
-    requested. Returns the number of drafts made.
-
-    Month surveyed with the web app: one personal draft per doctor, {button_replace} opening the
-    変更申請 section of their own page ({name} is available too), plus one draft to l_email_extra
-    without a personal link. Month surveyed by Google Form (no personal pages): one draft Bcc'd to
-    everyone, {button_replace} opening the standing Google Form (config.json's url_replace_form)."""
-    dict_config = load_drive_config(services.drive, dp.id_config)
+    """Draft (never send) one roster email from dutyshift/template/<name_template>.json, Bcc'd to
+    every active doctor and l_email_extra. {button} links to the assignment sheet. There is no
+    swap-request link: the wording points doctors to their own page, and a {button_replace} left
+    in a template turns into that same guidance as plain text. Also opens swap requests for the
+    month on the doctors' pages. Returns whether a draft was made."""
     dict_email = load_email_template(services.drive, dp.cache.get_or_create(services.drive, 'dutyshift/template'), name_template)
     d_member = read_member(services.drive, services.sheets, dp.id_config, year_plan, month_plan)
     d_active = d_member.loc[d_member['active'] == True, :]
     has_email = d_active['email'].map(lambda email: isinstance(email, str) and bool(email.strip()))
     if not has_email.all():
         print('[WARNING] No email on file -- excluded:', ', '.join(d_active.loc[~has_email, 'name_jpn_full']))
-    d_active = d_active.loc[has_email]
-    l_email_extra = [email for email in l_email_extra if email not in d_active['email'].tolist()]
-    str_button = str_email_button_html.format(url=url_sheet, label=dict_email['button_label'])
+    l_email = [email.strip() for email in d_active.loc[has_email, 'email']]
+    l_email += [email for email in l_email_extra if email not in l_email]
+    if not l_email:
+        print('No recipients with an email on file -- nothing drafted.')
+        return False
 
-    def button_replace(url):
-        return str_email_button_html.format(url=url, label=dict_email['button_label_replace'])
-
-    def draft(header, address, str_button_replace, name):
-        dict_field = dict(year=year_plan, month=month_plan, name=name, **dict_format)
-        message = MIMEText(dict_email['body'].format(button=str_button, button_replace=str_button_replace, **dict_field), 'html')
-        message[header] = address
-        message['subject'] = dict_email['subject'].format(**dict_field)
-        str_raw = base64.urlsafe_b64encode(message.as_bytes()).decode()
-        services.gmail.users().drafts().create(userId='me', body={'message': {'raw': str_raw}}).execute()
-
-    # Opens the 変更申請 section first, so the links in the drafts work.
-    if not publish_swap(services, dp, year_plan, month_plan, open_page=True):
-        l_email = d_active['email'].tolist() + l_email_extra
-        if not l_email:
-            print('No recipients with an email on file -- nothing drafted.')
-            return 0
-        if not dict_config.get('url_replace_form'):
-            raise KeyError("This month was surveyed by Google Form, so swaps are requested by Google Form too, but "
-                           "dutyshift/config/config.json has no 'url_replace_form'.")
-        draft('bcc', ', '.join(l_email), button_replace(dict_config['url_replace_form']), '')
-        print('Drafted one email to', len(l_email), 'recipient(s) (not sent).')
-        return 1
-
-    dict_url = swap_urls(services, dp, dict_config, year_plan, month_plan)
-    n_draft = 0
-    for _, row in d_active.iterrows():
-        url = dict_url.get(norm_id_member(row['id_member']))
-        if url is None:
-            print('[WARNING] No personal page (not in the survey), drafted without a swap link:', row['name_jpn_full'])
-        draft('to', row['email'].strip(), button_replace(url) if url else STR_REPLACE_NO_LINK, row['name_jpn_full'])
-        n_draft += 1
-    if l_email_extra:
-        draft('bcc', ', '.join(l_email_extra), STR_REPLACE_NO_LINK, '')
-        print('Drafted one email to', len(l_email_extra), 'extra recipient(s), without a personal link (not sent).')
-    print('Drafted', n_draft, 'personal email(s) (not sent).')
-    return n_draft + bool(l_email_extra)
+    is_open_page = publish_swap(services, dp, year_plan, month_plan, open_page=True)
+    dict_field = dict(year=year_plan, month=month_plan, **dict_format)
+    str_body = dict_email['body'].format(
+        button=str_email_button_html.format(url=url_sheet, label=dict_email['button_label']),
+        button_replace='（変更申請は、' + _replace_guide(is_open_page) + 'お願いします）', **dict_field)
+    message = MIMEText(str_body, 'html')
+    message['bcc'] = ', '.join(l_email)
+    message['subject'] = dict_email['subject'].format(**dict_field)
+    str_raw = base64.urlsafe_b64encode(message.as_bytes()).decode()
+    services.gmail.users().drafts().create(userId='me', body={'message': {'raw': str_raw}}).execute()
+    print('Drafted one email to', len(l_email), 'recipient(s) (not sent).')
+    return True
 
 
 def draft_dropin_notification(config, year_plan, month_plan, str_deadline):
@@ -324,13 +298,7 @@ def update_calendar(config, year_plan, month_plan, num_retries=5):
     id_config = dp.id_config
     dict_drive_config = load_drive_config(services.drive, id_config)
     id_calendar = dict_drive_config['id_calendar']
-    # Where each event's description says to request a swap: the doctor's own page -- in words,
-    # never their link, since everyone on the calendar sees it -- or the Google Form for a month
-    # surveyed by Google Form.
-    if publish_swap(services, dp, year_plan, month_plan, open_page=True):
-        str_replace = STR_REPLACE_PERSONAL
-    else:
-        str_replace = dict_drive_config.get('url_replace_form', '当直係まで')
+    str_replace = _replace_guide(publish_swap(services, dp, year_plan, month_plan, open_page=True))
     d_member = read_csv(services.drive, dp.id_month, 'member.csv')
 
     # Access calendar
@@ -379,8 +347,7 @@ def update_calendar(config, year_plan, month_plan, num_retries=5):
     print('Done')
 
 
-def add_duty(service, id_calendar, d_date_duty, d_member, d_time_duty, d_availability, num_retries=5,
-            str_replace=STR_REPLACE_PERSONAL):
+def add_duty(service, id_calendar, d_date_duty, d_member, d_time_duty, d_availability, num_retries, str_replace):
 
     dict_name = {int(i): n.replace('　', ' ') for i, n in zip(d_member['id_member'], d_member['name_jpn_full'])}
     d_date_duty = pd.merge(d_date_duty, d_member[['id_member','name_jpn_full','email']], on='id_member', how='left')

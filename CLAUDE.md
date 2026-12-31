@@ -47,11 +47,14 @@ deliberately, don't let installs silently drift. Core libraries actually importe
   notification emails: survey announcement, reminder, provisional roster and final roster. See
   `script/form.py::prepare_form`, `script/collect.py::draft_reminder` (with the web app, both
   draft one personal email per doctor via `script/webform.py::draft_personal_emails`), and
-  `script/notify.py::draft_dropin_notification`/`draft_fixed_notification`.
+  `script/notify.py::draft_dropin_notification`/`draft_fixed_notification` (one Bcc'd
+  draft each, via `_draft_notification`).
 - Survey web app (`gas/`, no Python dependency): Google Apps Script (`Code.gs`), deployed by
   hand, serves as a JSON API. Doctors open a static copy of its page on GitHub Pages
   (`web/index.html`, built by `gas/build_page.py`, deployed by `.github/workflows/pages.yml` on
-  a push to `main`). The script and Python share only Drive files. See `gas/README.md`.
+  a push to `main`). The script and Python share only Drive files. The same page takes
+  the availability survey and, once the roster is out, swap requests (変更申請). See
+  `gas/README.md`.
 - `PyQt5` — the GUI layer (`script/gui.py`), a plain desktop app with no notebook/kernel
   involved. Every pipeline call (Google API round-trips, the MILP solve) can take a while, so
   each button click runs its work on a background `QThread` (`_Worker`/`_run_async` in
@@ -92,7 +95,9 @@ asks for confirmation first (`_confirm`):
    everything else 可; doctors only correct that calendar and mark 希望) and registers the
    month in `dutyshift/config/webform_index.json` (every doctor's permanent access token — one
    URL per doctor for good, the page has a month switcher — plus every published month; only the
-   newest is open for answers, and only until it's closed, earlier ones are read-only) for the
+   newest is open for answers, and only until it's closed, earlier ones are read-only; a month's
+   `swap` flag, set later by `script/swap.py::publish_swap`, opens swap requests on its page, and
+   re-running Ask clears it) for the
    Google Apps Script web app in `gas/` (deployed once by hand, its
    `/exec` URL in `config.json`'s `url_webapp` — see `gas/README.md`). Doctors' links point at a
    static copy of the page on GitHub Pages (`config.json`'s `url_page`; `web/index.html`, built
@@ -157,15 +162,15 @@ asks for confirmation first (`_confirm`):
    time, each run adds a roster tab `ver.<yyyymmdd>` (`_2`, `_3`, … on the same day) rather than
    touching one that may have been hand-edited, and overwrites the computed `score` tab);
    `draft_dropin_notification` (drafts, never sends, the provisional-roster email linking to that
-   sheet, wording from `dutyshift/template/dropin.json`; web-app month:
-   one personal draft per doctor whose {button_replace} opens the 変更申請 section of their own page,
-   and this is what opens swap requests there, `script/swap.py::publish_swap`; Google-Form month:
-   one Bcc'd draft linking to the standing swap Google Form); calendar — `preview_calendar` (read-only
-   diff against the events already there) shown in a confirmation dialog, then `update_calendar`
-   (publishes only the differences, target `id_calendar` read fresh from
-   `dutyshift/config/config.json`); `draft_fixed_notification` (drafts, never sends, an email
-   announcing the finalized roster, same recipients rule, plus one draft without a personal link to
-   the extras configured in `dutyshift/config/config.json`'s `l_email_extra_fixed`, wording from
+   sheet, wording from `dutyshift/template/dropin.json`. One draft, Bcc'd to
+   everyone; it carries no swap-request link, only words pointing to the doctor's own page, where
+   swap requests open from this point, `script/swap.py::publish_swap`); calendar — `preview_calendar` (read-only diff against
+   the events already there) shown in a confirmation dialog, then `update_calendar` (publishes only
+   the differences, target `id_calendar` read fresh from `dutyshift/config/config.json`; publishing
+   also opens swap requests, and events likewise say where to request in words, never a link);
+   `draft_fixed_notification` (drafts, never sends, an email
+   announcing the finalized roster, drafted the same way, Bcc'd also to the extras configured in
+   `dutyshift/config/config.json`'s `l_email_extra_fixed`, wording from
    `dutyshift/template/fixed.json`).
 6. **交代 (Replace)** — **independent of the month selector**: from the provisional roster until
    the end of the month, swap requests (from the 変更申請 section of the doctors' survey pages,
@@ -176,8 +181,11 @@ asks for confirmation first (`_confirm`):
    in one table, one checkbox each; rows that can't be applied (no such slot, a name not
    on the roster, a slot that changed hands since the request) are shown but not selectable. Swaps
    between 指定医 and 非指定医 are flagged when they make an on-call doctor necessary or unnecessary
-   (`script/swap.py::pairing_warnings`; the page shows the same warning when requesting). Applying runs `replace_assignment` per month, updates
-   each month's sheet, and for months already on the calendar shows the calendar changes for
+   (`script/swap.py::pairing_warnings`; the page shows the same warning when requesting), as are
+   swaps that break the optimizer's overlap or ECT当番 rules (`overlap_warnings`). The check
+   also refreshes `swap.json`, the page's copy of the roster, and opens swap requests for a month
+   whose roster already went out. Applying runs `replace_assignment` per month, updates each
+   month's sheet, and for months already on the calendar shows the calendar changes for
    confirmation before publishing them.
 
 Each tab only wires widgets to `script/*.py` functions. Every `build_*_panel(state)` returns a
@@ -219,10 +227,11 @@ old `lp_root`). Nothing under the Drive `dutyshift` folder is version-controlled
 | `script/webform.py` | Web-app survey's Python side: reads the `weekly` tab, builds/publishes `webform.json`, keeps `webform_index.json` (tokens, months, `closed_at`), picks the link address (`survey_base_url`), drafts personal emails, reads `webform_response/*.json`. |
 | `gas/` | The web app itself (Google Apps Script: `Code.gs` + `index`/`style`/`app.html`), deployed by hand; `gas/build_page.py` builds the static page `web/index.html` doctors open (GitHub Pages); `gas/preview.py` renders it locally with sample data. See `gas/README.md`. |
 | `web/index.html` | Generated by `gas/build_page.py`, committed, and published to GitHub Pages by `.github/workflows/pages.yml`. Don't edit by hand. |
+| `script/ect_leader.py` | Who leads ECT each day, whose team is kept out of ECT当番: Wed/Thu from an external hand-kept Google Sheet (`config.json`'s `id_ect_leader`), other weekdays from the roster's `ect_leader`. |
 | `script/swap.py` | Swap requests from the doctors' survey pages: builds/publishes `swap.json` (each slot's holder, 交代候補, on-call warnings), reads `swap_request/*.json`, and holds the on-call pairing rule and the 代理候補 rule shared with the calendar. |
 | `script/collect.py` | Survey answers: status table, reminder drafts, close/reopen, and collecting them into an availability matrix. |
 | `script/notify.py` | Creates the assignment Google Sheet, drafts drop-in/fixed notification emails, and publishes/diffs the schedule against Google Calendar events. |
-| `script/replace.py` | Shift-swap request handling (both the current and the next month). |
+| `script/replace.py` | Shift-swap requests on the operator's side: merges page and Google-Form requests, checks and applies them (both the current and the next month). |
 | `script/check.py` | Small sanity-check helpers. |
 
 ## Conventions to know before editing
@@ -241,7 +250,7 @@ old `lp_root`). Nothing under the Drive `dutyshift` folder is version-controlled
 - **Drive folder layout**: `dutyshift/config/member` (roster, a native Google Sheet with one
   tab per month, `member_<yyyymm>`, plus a `weekly` tab — each doctor's regular weekly
   unavailability, cells blank / `×` / `×第1,3`, read by `script/webform.py::read_weekly_schedule`); `dutyshift/config/config.json` (`id_template_form`,
-  `id_calendar`, `l_email_extra_fixed`, `url_replace_form`, `url_webapp`, `url_page` — read fresh from Drive by
+  `id_calendar`, `l_email_extra_fixed`, `url_replace_form`, `url_webapp`, `url_page`, `id_ect_leader` — read fresh from Drive by
   `script/helper.py::load_drive_config` on every call and edited directly on Drive, no code
   change needed); `dutyshift/config/webform_index.json` (web-app survey: permanent per-doctor
   tokens and the published months — written by "Ask", see `script/webform.py`);
@@ -251,7 +260,8 @@ old `lp_root`). Nothing under the Drive `dutyshift` folder is version-controlled
   there is no code-side default or seeding, so a missing file is an error);
   `dutyshift/result/<year>/<month, zero-padded>/` (e.g. `dutyshift/result/2026/08/`: the live
   per-month CSVs, the survey — `webform.json` + `webform_response/` or the `form_<yyyymm>`
-  Google Form — `swap.json` + `swap_request/` (swap requests, see `script/swap.py`), `deadline.json`, `progress.json`, `solver_params.json`, and the
+  Google Form — `swap.json` + `swap_request/` (swap requests, see `script/swap.py`),
+  `deadline.json`, `progress.json`, `solver_params.json`, and the
   `assignment_<yyyymm>` sheet). Beneath it, `<prefix>_<timestamp>/` folders (`form_`, `clct_`,
   `asgn_`, `rplc_`) hold a timestamped snapshot from each run of a stage that writes results,
   alongside the live copy — the only audit trail this system has. `script/drive_io.py::month_folder_path(year, month)` is the single
@@ -266,8 +276,11 @@ old `lp_root`). Nothing under the Drive `dutyshift` folder is version-controlled
   fetched through `doPost`. `gas/app.html::boot` handles both, so keep both working. The
   token in the URL is the only credential. The script must only ever return a doctor
   their own data. The one exception is `buildSwap_`: for the doctor's *own* slots it also returns
-  colleagues' names, which of them are 交代候補, and the on-call effect of choosing them (what the
-  shared calendar already shows) -- never other doctors' duties, answers or requests.
+  colleagues' names, which of them are 交代候補 (as on the shared calendar), and the on-call effect
+  of choosing them (which implies who is 指定医) -- never other doctors' duties, answers or requests.
+- **ECT availability**: the web app asks each `ect_subleader` doctor about ECT directly (`duties` per
+  member in `webform.json`, on top of the section's). `duty.csv` contains `ect` rows only then;
+  without them (Google Form, older months) `collect_availability` copies the 'am' answer.
 - `script/parameter.py` holds base data only — no precomputed derived globals. Views that used
   to live there as `dict_duty`/`dict_duty_jpn`/`dict_time_duty`/`l_class_duty`/`dict_score_class`
   are now computed on demand, at the point of use, by shared functions in `script/helper.py`:
@@ -284,5 +297,6 @@ old `lp_root`). Nothing under the Drive `dutyshift` folder is version-controlled
 automated test suite. There is no pytest/unittest setup and no test command to run. Treat
 changes to the optimizer as needing manual verification (re-run the relevant GUI panel against
 real or sample data) rather than assuming test coverage exists. For the survey page,
-`python gas/preview.py` renders it with sample data and stubbed server calls (no Google account
+`python gas/preview.py` renders it (swap requests included, on the earlier month) with sample data
+and stubbed server calls (no Google account
 needed), and `gas/build_page.py --api <url>` can point the static page at a local mock.

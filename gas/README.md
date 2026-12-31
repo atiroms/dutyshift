@@ -7,9 +7,10 @@ of the page and see that month's calendar already filled in from their weekly sc
 rules out start as 不可 (×), the rest as 可 (○). They correct it for that month's one-off plans,
 mark the days they'd like as 希望 (◎), and submit. Only the newest published month takes answers,
 and only until the 回答状況 tab closes it. Earlier months stay viewable, read-only.
+Once a month's roster is out, the same page also takes swap requests (変更申請) for it.
 
 No server: Google hosts the script, and it talks to the Python side only through Drive files
-(see the header of `Code.gs` and `script/webform.py`). Doctors open a static copy of the page
+(see the header of `Code.gs`, `script/webform.py` and `script/swap.py`). Doctors open a static copy of the page
 hosted on GitHub Pages (`web/index.html`, built by `build_page.py`). It fetches its data from
 the script, which works as a JSON API (`doPost`). The script can also serve the page itself
 (`doGet`, `<url_webapp>?t=<token>`), but a doctor signed in to several Google accounts can't open
@@ -18,7 +19,7 @@ that: Google rewrites the address to `.../macros/u/1/s/...` and shows "現在、
 
 | File | Role |
 |---|---|
-| `Code.gs` | `doPost` (JSON API for the static page: `payload` / `submit`), `doGet` (serves the page itself, for links sent before the static page), `getPayload` (one doctor's month), `submitResponse` (validates and saves an answer), `submitSwap` / `cancelSwap` (swap requests). |
+| `Code.gs` | `doPost` (JSON API for the static page: `payload` / `submit` / `swap` / `swap_cancel`), `doGet` (serves the page itself, for links sent before the static page), `getPayload` (one doctor's month), `submitResponse` (validates and saves an answer), `submitSwap` / `cancelSwap` (swap requests). |
 | `index.html` / `style.html` / `app.html` | The page: markup, CSS, and client JS. |
 | `appsscript.json` | Manifest: runs as the deploying user, accessible to anyone with the link. |
 | `build_page.py` | Builds the static page, `web/index.html`, pointed at `url_webapp` (`python gas/build_page.py`). |
@@ -65,6 +66,11 @@ above). After changing any file, paste it into the editor again, then go to **De
 deployment keeps the same `/exec` URL. A **New deployment** would create a different URL, and
 every link already mailed out would break.
 
+To check that the deployed `Code.gs` knows an action, POST it with a made-up token: a known action
+answers "URL が正しくないか、…", an unknown one "不正なリクエストです。". Nothing is written.
+
+    curl -sL -H 'Content-Type: text/plain' --data '{"action":"swap","t":"invalid-token-00000000"}' <url_webapp>
+
 With [clasp](https://github.com/google/clasp) (`npm i -g @google/clasp`), you can skip the
 copy-and-paste. Run `clasp login` once, then `clasp clone <scriptId> --rootDir gas` and
 `clasp push` from the repo root. `.clasp.json` holds your script id and is gitignored. Deploy
@@ -99,8 +105,8 @@ from the editor as above.
    doctor's own slots, each with a choice of who takes over and an on-call warning when 指定医 status
    changes. Requests land in `swap_request/<id_member>.json`; the 交代 tab lists them and applies the
    ones you tick. The old swap Google Form is still read for as long as `config.json` has
-   `url_replace_form`. Remove that key once nobody uses the form (it is still needed for a month
-   surveyed by Google Form).
+   `url_replace_form`. Nothing links to the form any more except calendar events up to
+   January 2027; remove that key once those are over.
 
 To revoke a URL (e.g. a link was forwarded by mistake), delete that doctor's entry from
 `members` in `webform_index.json`, then re-run Ask. They get a new token, and so a new URL.

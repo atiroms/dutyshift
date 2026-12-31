@@ -39,7 +39,10 @@ def prepare_form(config, year_plan, month_plan, l_holiday, l_date_ect_cancel, l_
     if mode not in ('webapp', 'form'):
         raise ValueError("mode must be 'webapp' or 'form', got " + repr(mode))
     dict_duty = duty_order(dict_duty_info)
-    dict_duty_jpn = duty_jpn_labels(dict_duty_info)
+    # Only the web app can ask individual doctors (ECT当番's candidates) about ECT; the Google
+    # Form's sections are per title, so there it stays inferred from the 'am' answer. duty.csv
+    # listing 'ect' or not is how script/collect.py tells the two apart.
+    dict_duty_jpn = duty_jpn_labels(dict_duty_info, include_ect=(mode == 'webapp'))
 
     print('[1/3] Preparing calendar and duty list...')
     services = get_services(config, SCOPE_DRIVE_FORMS_GMAIL)

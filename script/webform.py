@@ -3,7 +3,8 @@
 Each doctor gets one personal URL to a Google Apps Script web app (source in gas/, deployed once
 by hand -- see gas/README.md), and keeps using that same URL every month: the page has a month
 switcher. Nothing here talks to Apps Script directly; the two sides only share Drive files (all
-owner-only -- the web app runs as the owner and only ever hands a doctor their own data):
+owner-only -- the web app runs as the owner and only ever hands a doctor their own data).
+The same page also takes swap requests once the roster is out: see script/swap.py.
 
 - dutyshift/config/webform_index.json -- written here by "Ask" (update_webform_index):
   every doctor's permanent access token, and every month published so far with the id_member's
@@ -11,7 +12,8 @@ owner-only -- the web app runs as the owner and only ever hands a doctor their o
 - dutyshift/result/<year>/<month>/webform.json -- written here by "Ask" (publish_webform):
   everything needed to render that month's page -- its dates and duties, the per-section duty
   sets (script/parameter.py::l_form_section, the same sections the Google Form uses), which
-  section each doctor answers, and each doctor's starting answer: every slot their weekly
+  section and duties each doctor answers (ect_subleader doctors get ECT on top of their
+  section's), and each doctor's starting answer: every slot their weekly
   schedule rules out is pre-set to 不可, everything else to 可 (see "Weekly schedule" below).
 - dutyshift/result/<year>/<month>/webform_response/<id_member>.json -- written by the web app on
   every submission (latest only; webform_response/history/ keeps every submission), read here
@@ -163,7 +165,7 @@ def build_webform_spec(year_plan, month_plan, d_cal, d_cal_duty, d_member, str_d
     l_form_section entry covers (those doctors get no URL, same as they'd be missing from the
     Google Form's name dropdown); l_name_no_schedule the doctors with no weekly-tab row."""
     dict_order = duty_order(dict_duty_info)
-    dict_jpn = duty_jpn_labels(dict_duty_info)
+    dict_jpn = duty_jpn_labels(dict_duty_info, include_ect=True)
     dict_short = dict(zip(dict_duty_info['duty'], dict_duty_info['duty_short']))
 
     def sort_duty(l_duty):
@@ -206,15 +208,17 @@ def build_webform_spec(year_plan, month_plan, d_cal, d_cal_duty, d_member, str_d
             continue
         id_member = norm_id_member(row['id_member'])
         idx_section = dict_section_title[row['title_short']]
+        # ECT当番 is a matter of the person, not the title, so it can't be part of the section.
+        l_duty_member = sort_duty(l_section[idx_section]['duties'] + (['ect'] if row['ect_subleader'] == True else []))
         if dict_weekly is not None and id_member not in dict_weekly:
             l_name_no_schedule.append(row['name_jpn_full'])
         l_member.append({
             'id_member': id_member,
             'name': row['name_jpn_full'],
             'section': idx_section,
-            # Starting answer: these date_duty keys 不可, every other one of the section's 可.
-            'unavailable': initial_unavailable((dict_weekly or {}).get(id_member, {}), l_day,
-                                               l_section[idx_section]['duties']),
+            'duties': l_duty_member,
+            # Starting answer: these date_duty keys 不可, every other one of the doctor's 可.
+            'unavailable': initial_unavailable((dict_weekly or {}).get(id_member, {}), l_day, l_duty_member),
         })
 
     spec = {
