@@ -54,14 +54,12 @@
     document.body.classList.toggle('readonly', !P.editable);
     $('request').value = prev.request || '';
     $('request').readOnly = !P.editable;
-    $('btn-submit').textContent = state.submittedAt ? '再提出する' : '提出する';
 
     renderMonths();
     renderHeader();
     swapEditing = null;
     renderSwap();
     renderBasic();
-    renderLegend();
     renderCalendar();
   }
 
@@ -76,7 +74,8 @@
     nav.innerHTML = '';
     nav.hidden = P.months.length <= 1;
     P.months.forEach(function (m) {
-      var btn = el('button', null, Number(m.ym.slice(0, 4)) + '年' + Number(m.ym.slice(4)) + '月');
+      var btn = el('button', null,
+        (Number(m.ym.slice(0, 4)) === P.year ? '' : m.ym.slice(0, 4) + '年') + Number(m.ym.slice(4)) + '月');
       btn.type = 'button';
       btn.setAttribute('aria-current', String(m.ym === P.ym));
       if (m.editable) btn.appendChild(el('span', 'open', '受付中'));
@@ -106,14 +105,16 @@
   /* ================================================================ header */
 
   function renderHeader() {
-    $('h-title').textContent = P.title;
+    $('h-year').textContent = P.year;
+    $('h-month').textContent = P.month + '月';
     $('h-name').textContent = P.name;
-    $('h-desc').textContent = P.description || '';
-    $('h-desc').hidden = !P.editable;
-    $('h-deadline').textContent = P.deadline ? '締切 ' + P.deadline : '締切 未設定';
-    $('h-deadline').hidden = !P.editable;
-    $('h-closed').hidden = P.editable;
-    $('h-noanswer').hidden = P.editable || !!state.submittedAt;
+    $('h-art').setAttribute('href', '#art-' + P.month);  // gas/art.html
+    var root = document.documentElement;
+    root.setAttribute('data-month', P.month);            // the month's colours, gas/style.html
+    var bar = document.querySelector('meta[name="theme-color"]');  // the browser's own bar
+    if (bar) bar.content = getComputedStyle(root).getPropertyValue('--theme-1').trim();
+    $('h-deadline').textContent = !P.editable ? '受付終了' : P.deadline ? '締切 ' + P.deadline : '締切 未設定';
+    $('sec-request').hidden = !P.editable && !$('request').value;
     document.title = P.title;
     renderStatus();
   }
@@ -128,14 +129,23 @@
     var pill = $('h-status');
     if (state.dirty && state.submittedAt) {
       pill.className = 'pill dirty';
-      pill.textContent = '変更あり（未提出）';
+      pill.textContent = '変更が未提出';
     } else if (state.submittedAt) {
       pill.className = 'pill done';
       pill.textContent = '提出済み ' + formatTime(state.submittedAt);
     } else {
       pill.className = 'pill';
-      pill.textContent = '未提出';
+      pill.textContent = P.editable ? '未提出' : '回答なし';
     }
+    renderSubmit();
+  }
+
+  /** The button says where the answer stands; it rests while there is nothing new to send. */
+  function renderSubmit() {
+    var btn = $('btn-submit');
+    var done = !!state.submittedAt && !state.dirty;
+    btn.disabled = sending || done;
+    btn.textContent = done ? '提出済み' : state.submittedAt ? '再提出する' : '提出する';
   }
 
   function markDirty() {
@@ -275,6 +285,7 @@
     comment.oninput = function () { swapEditing.comment = comment.value; };
     form.appendChild(field('コメント', comment));
 
+    form.appendChild(el('p', 'swap-note', 'お互いの枠を交換するときは、相手の先生も申請が必要です。'));
     var actions = el('div', 'swap-actions');
     actions.appendChild(button('ghost', 'やめる', function () { swapEditing = null; renderSwap(); }));
     actions.appendChild(button('primary', swapSending ? '送信中…' : '申請する', function () { sendSwap(slot); }));
@@ -304,8 +315,8 @@
 
   function callSwap(message, call) {
     sending = swapSending = true;
-    $('btn-submit').disabled = true;
-    var done = function () { sending = swapSending = false; $('btn-submit').disabled = false; };
+    renderSubmit();
+    var done = function () { sending = swapSending = false; renderSubmit(); };
     var run = google.script.run
       .withSuccessHandler(function (swap) {
         done();
@@ -347,26 +358,6 @@
 
   /* ================================================================ calendar */
 
-  function renderLegend() {
-    var legend = $('legend');
-    legend.innerHTML = '';
-    [0, 1, 2].forEach(function (v) {
-      var item = el('span', 'item');
-      item.appendChild(el('span', 'mark v' + v, MARK[v]));
-      item.appendChild(document.createTextNode(WORD[v]));
-      legend.appendChild(item);
-    });
-    var ovr = el('span', 'item');
-    ovr.appendChild(el('span', 'ovr-dot'));
-    ovr.appendChild(document.createTextNode('はじめの状態から変更'));
-    legend.appendChild(ovr);
-    var abbr = el('span', 'item');
-    abbr.textContent = P.duties.map(function (d) {
-      return P.duty_short[d] === P.duty_labels[d] ? null : P.duty_short[d] + '＝' + P.duty_labels[d];
-    }).filter(Boolean).join('　');
-    if (abbr.textContent) legend.appendChild(abbr);
-  }
-
   function renderCalendar() {
     var cal = $('calendar');
     cal.innerHTML = '';
@@ -382,15 +373,18 @@
       num.type = 'button';
       num.appendChild(document.createTextNode(String(day.date)));
       if (day.holiday_wday) num.appendChild(el('span', 'tag', '祝'));
+      num.setAttribute('aria-label', day.label + ' をまとめて変更');
+      if (P.editable) num.title = 'この日をまとめて変更';
       num.onclick = function () { paintDay(day); };
       cell.appendChild(num);
 
       day.duties.forEach(function (duty) {
         var key = day.date + '_' + duty;
         var v = state.avail[key];
-        var chip = el('button', markClass('chip', v) + (v !== initial[key] ? ' ovr' : ''));
+        var chip = el('button', markClass('chip', v));
         chip.type = 'button';
         chip.setAttribute('data-key', key);
+        chip.title = P.duty_labels[duty];
         chip.setAttribute('aria-label', day.label + ' ' + P.duty_labels[duty] + ': ' + (isCode(v) ? WORD[v] : '未入力'));
         chip.appendChild(el('span', 'lb', P.duty_short[duty]));
         chip.appendChild(el('span', 'mk', isCode(v) ? MARK[v] : '?'));
@@ -418,29 +412,27 @@
     if (changed) { markDirty(); renderCalendar(); }
   }
 
+  /** How many slots carry each mark. In the bottom bar while the month is
+   *  open, under the calendar once it's closed (style.html shows one or the other). */
   function renderSummary() {
-    var count = { 0: 0, 1: 0, 2: 0, unset: 0 };
+    var count = { 0: 0, 1: 0, 2: 0 };
     Object.keys(state.avail).forEach(function (key) {
-      var v = state.avail[key];
-      if (isCode(v)) count[v]++; else count.unset++;
+      if (isCode(state.avail[key])) count[state.avail[key]]++;
     });
-    var summary = $('summary');
-    summary.innerHTML = '';
-    [2, 1, 0].forEach(function (v) {
-      var s = el('span');
-      s.appendChild(document.createTextNode(WORD[v] + ' '));
-      s.appendChild(el('b', null, String(count[v])));
-      summary.appendChild(s);
+    ['summary', 'dock-counts'].forEach(function (id) {
+      var box = $(id);
+      box.innerHTML = '';
+      [2, 1, 0].forEach(function (v) {
+        var item = el('span', 'count');
+        item.title = WORD[v];
+        item.setAttribute('role', 'img');
+        item.setAttribute('aria-label', WORD[v] + ' ' + count[v] + '枠');
+        item.appendChild(el('span', 'mark v' + v, MARK[v]));
+        item.appendChild(el('b', null, String(count[v])));
+        box.appendChild(item);
+      });
     });
-
-    var remaining = $('remaining');
-    if (count.unset > 0) {
-      remaining.className = 'remaining';
-      remaining.textContent = '未入力 ' + count.unset;
-    } else {
-      remaining.className = 'remaining' + (count[2] > 0 ? ' ok' : '');
-      remaining.textContent = '希望 ' + count[2] + ' 枠';
-    }
+    $('btn-reset').hidden = !P.editable || changedKeys().length === 0;
   }
 
   /* ================================================================ reset */
@@ -452,10 +444,8 @@
   function onReset() {
     if (!P.editable) return;
     var n = changedKeys().length;
-    if (n === 0) { toast('はじめの状態のままです'); return; }
-    openModal('はじめの状態に戻す',
-      '登録されている週間スケジュールどおりの状態に戻します。変更した ' + n + ' 枠（◎ を含む）が元に戻ります。',
-      'はじめの状態に戻す',
+    if (n === 0) return;
+    openModal('変更を元に戻しますか？', '変更した ' + n + ' 枠を、登録されている週間スケジュールの状態に戻します。', '元に戻す',
       function (choice) {
         if (choice !== 'ok') return;
         Object.keys(initial).forEach(function (k) { state.avail[k] = initial[k]; });
@@ -555,7 +545,7 @@
     if (P.ask_assign_twice && state.assign_twice === null) {
       $('f-assign-twice').classList.add('invalid');
       $('f-assign-twice').scrollIntoView({ behavior: 'smooth', block: 'center' });
-      return '月2回ご担当の可否を選択してください';
+      return '月2回のご担当の可否を選択してください';
     }
     var missing = Object.keys(state.avail).filter(function (k) { return !isCode(state.avail[k]); });
     if (missing.length > 0) {
@@ -573,27 +563,27 @@
     if (error) { toast(error, true); return; }
     var btn = $('btn-submit');
     var ym = P.ym;
+    var answer = collectAnswer();
+    var sent = JSON.stringify(answer);
     sending = true;
     btn.disabled = true;
     btn.textContent = '送信中…';
     google.script.run
       .withSuccessHandler(function (res) {
         sending = false;
-        btn.disabled = false;
-        btn.textContent = '再提出する';
         if (P.ym !== ym) return;
         state.submittedAt = res.submitted_at;
-        state.dirty = false;
+        // Anything changed while it was being sent still has to go out.
+        state.dirty = JSON.stringify(collectAnswer()) !== sent;
         renderStatus();
         toast('提出しました。受付中は何度でも修正できます。');
       })
       .withFailureHandler(function (err) {
         sending = false;
-        btn.disabled = false;
-        btn.textContent = state.submittedAt ? '再提出する' : '提出する';
+        renderSubmit();
         toast((err && err.message) || '送信に失敗しました。通信環境をご確認ください。', true);
       })
-      .submitResponse(ym, P.token, collectAnswer());
+      .submitResponse(ym, P.token, answer);
   }
 
   /* ================================================================ start */

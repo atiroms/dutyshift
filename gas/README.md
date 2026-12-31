@@ -21,6 +21,7 @@ that: Google rewrites the address to `.../macros/u/1/s/...` and shows "現在、
 |---|---|
 | `Code.gs` | `doPost` (JSON API for the static page: `payload` / `submit` / `swap` / `swap_cancel`), `doGet` (serves the page itself, for links sent before the static page), `getPayload` (one doctor's month), `submitResponse` (validates and saves an answer), `submitSwap` / `cancelSwap` (swap requests). |
 | `index.html` / `style.html` / `app.html` | The page: markup, CSS, and client JS. |
+| `art.html` | The header's twelve monthly pictures (inline SVG, one `<symbol>` per month). |
 | `appsscript.json` | Manifest: runs as the deploying user, accessible to anyone with the link. |
 | `build_page.py` | Builds the static page, `web/index.html`, pointed at `url_webapp` (`python gas/build_page.py`). |
 | `preview.py` | Renders the page locally with sample data, for design work (`python gas/preview.py`). |
@@ -32,7 +33,7 @@ Do this with the same Google account that owns the `dutyshift` Drive folder.
 1. Open <https://script.google.com>, **New project**, and name it (e.g. `dutyshift-webform`).
 2. **Project Settings** → enable *Show "appsscript.json" manifest file in editor*.
 3. Recreate the files in the editor with the contents from this folder: `Code.gs` (replace the
-   default `コード.gs`/`Code.gs`), the HTML files `index`, `style` and `app` (**+** → HTML; the
+   default `コード.gs`/`Code.gs`), the HTML files `index`, `style`, `art` and `app` (**+** → HTML; the
    editor adds `.html` itself), and `appsscript.json`.
 4. **Deploy** → **New deployment** → type **Web app**:
    - Execute as: **Me**
@@ -63,7 +64,9 @@ If `dutyshift` is not a top-level folder in My Drive, set the Script Property
 After changing the HTML files, re-run `python gas/build_page.py` and publish `web/` again (step 7
 above). After changing any file, paste it into the editor again, then go to **Deploy** →
 **Manage deployments** → ✏️ → Version: **New version** → **Deploy**. Editing the existing
-deployment keeps the same `/exec` URL. A **New deployment** would create a different URL, and
+deployment keeps the same `/exec` URL. Deploy before publishing the next month with Ask: an older
+`Code.gs` ignores what it doesn't know in `webform.json` (e.g. each doctor's `duties`, which carry
+the ECT slots), without any error. A **New deployment** would create a different URL, and
 every link already mailed out would break.
 
 To check that the deployed `Code.gs` knows an action, POST it with a made-up token: a known action
@@ -90,6 +93,9 @@ from the editor as above.
    the month). Weekday holidays ignore it. Ask warns about doctors with no row (they start
    all-可) and stops on a cell it can't read. A doctor's starting values are fixed when Ask
    runs, so a change made afterwards needs Ask re-run.
+   Doctors whose roster row has `ect_subleader` also get ECT slots; the `月AM`, `水AM`, `木AM` cells
+   set their starting values, as for 午前日直. Someone made a candidate after Ask has no ECT slots
+   until Ask is re-run, and Collect counts them as 不可 for ECT.
 2. Doctors answer. Each submission overwrites `webform_response/<id_member>.json`. Every
    version is also kept in `webform_response/history/`. Doctors can reopen their link to
    check or change their answer.

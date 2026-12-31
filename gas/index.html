@@ -14,71 +14,62 @@
 
   <main class="page">
     <header class="hero">
-      <nav class="months" id="months" aria-label="対象月"></nav>
-      <h1 id="h-title"></h1>
-      <p class="who"><span id="h-name"></span> 先生</p>
+      <div class="hero-main">
+        <div>
+          <p class="hero-top"><span>当直希望調査</span><span class="who"><span id="h-name"></span> 先生</span></p>
+          <h1><span class="year" id="h-year"></span><span id="h-month"></span></h1>
+        </div>
+        <svg class="art" aria-hidden="true"><use id="h-art"/></svg>
+      </div>
       <div class="meta">
-        <span class="pill" id="h-deadline"></span>
+        <span class="pill deadline" id="h-deadline"></span>
         <span class="pill" id="h-status"></span>
       </div>
-      <p class="desc" id="h-desc"></p>
-      <p class="notice" id="h-closed" hidden>この月の希望調査の受付は終了しました。ご回答は確認のみできます。</p>
-      <p class="notice" id="h-noanswer" hidden>この月のご回答はありません。</p>
+      <nav class="months" id="months" aria-label="対象月"></nav>
     </header>
 
-    <section class="card" id="swap" hidden>
-      <div class="card-head"><h2>変更申請</h2></div>
-      <p class="hint">ご都合が合わなくなったときは、先生方同士で交代を調整のうえ、ご自身の担当枠から申請してください。当直係が確認して反映します。お互いの枠を交換するときは、相手の先生もご自身のページから申請してください。</p>
-      <div id="swap-list"></div>
-    </section>
+    <div class="sheet">
+      <section id="swap" hidden>
+        <h2>変更申請</h2>
+        <div id="swap-list"></div>
+      </section>
 
-    <section class="card" id="sec-basic" hidden>
-      <div class="card-head"><h2>基本情報</h2></div>
-      <div class="field" id="f-designation" hidden>
-        <span class="field-label">指定医の有無</span>
-        <div class="seg" role="radiogroup" aria-label="指定医の有無" data-field="designation">
-          <button type="button" role="radio" data-value="true">指定医</button>
-          <button type="button" role="radio" data-value="false">非指定医</button>
+      <section id="sec-calendar" aria-label="カレンダー">
+        <div class="cal" id="calendar"></div>
+        <div class="cal-foot">
+          <button type="button" class="btn ghost small" id="btn-reset" hidden>元に戻す</button>
+          <div class="counts" id="summary"></div>
         </div>
-      </div>
-      <div class="field" id="f-assign-twice" hidden>
-        <span class="field-label">月2回ご担当の可否</span>
-        <div class="seg" role="radiogroup" aria-label="月2回ご担当の可否" data-field="assign_twice">
-          <button type="button" role="radio" data-value="true">可</button>
-          <button type="button" role="radio" data-value="false">不可</button>
+      </section>
+
+      <section id="sec-basic" hidden>
+        <div class="field" id="f-designation" hidden>
+          <span class="field-label">指定医の有無</span>
+          <div class="seg" role="radiogroup" aria-label="指定医の有無" data-field="designation">
+            <button type="button" role="radio" data-value="true">指定医</button>
+            <button type="button" role="radio" data-value="false">非指定医</button>
+          </div>
         </div>
-      </div>
-    </section>
+        <div class="field" id="f-assign-twice" hidden>
+          <span class="field-label">月2回のご担当</span>
+          <div class="seg" role="radiogroup" aria-label="月2回のご担当" data-field="assign_twice">
+            <button type="button" role="radio" data-value="true">可</button>
+            <button type="button" role="radio" data-value="false">不可</button>
+          </div>
+        </div>
+      </section>
 
-    <section class="card" id="sec-calendar">
-      <div class="card-head"><span class="step">1</span><h2>カレンダー</h2></div>
-      <p class="hint hint-edit">登録されている週間スケジュールをもとに、<strong>可（○）・不可（×）</strong>を入れてあります。今月のご予定に合わせて修正し、<strong>当直を希望する日は◎</strong>にしてください。不定期のご予定がある日は×にしてください。枠を押すたびに <strong>○ → × → ◎ → ○</strong> の順に変わります。日付を押すと、その日の枠をまとめて変更できます。</p>
-      <div class="legend" id="legend"></div>
-      <div class="cal" id="calendar"></div>
-      <div class="cal-foot">
-        <div class="summary" id="summary"></div>
-        <button type="button" class="btn ghost small" id="btn-reset">はじめの状態に戻す</button>
-      </div>
-    </section>
-
-    <section class="card">
-      <div class="card-head"><span class="step">2</span><h2>ご意見・ご要望</h2></div>
-      <textarea id="request" rows="4" maxlength="2000" placeholder="任意"></textarea>
-    </section>
-
-    <p class="footnote">このページは毎月お使いいただけます（ブックマーク推奨）。提出後も、受付中はこのページから何度でも確認・修正できます。</p>
+      <section id="sec-request">
+        <h2><label for="request">ご意見・ご要望</label></h2>
+        <textarea id="request" rows="3" maxlength="2000" placeholder="任意"></textarea>
+      </section>
+    </div>
   </main>
 
   <div class="dock">
     <div class="dock-inner">
-      <div class="cycle" aria-hidden="true">
-        <span class="cycle-label">押すたびに</span>
-        <span class="mark v1">○</span><span class="arrow">→</span><span class="mark v0">×</span><span class="arrow">→</span><span class="mark v2">◎</span>
-      </div>
-      <div class="dock-right">
-        <span class="remaining" id="remaining"></span>
-        <button type="button" class="btn submit" id="btn-submit">提出する</button>
-      </div>
+      <div class="counts" id="dock-counts"></div>
+      <button type="button" class="btn primary submit" id="btn-submit">提出する</button>
     </div>
   </div>
 
@@ -95,6 +86,7 @@
     </div>
   </div>
 
+  <?!= include_('art'); ?>
   <script type="application/json" id="payload"><?!= payloadJson ?></script>
   <?!= include_('app'); ?>
 </body>

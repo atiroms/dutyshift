@@ -73,6 +73,11 @@ deliberately, don't let installs silently drift. Core libraries actually importe
 
 `main.py` is the entry point: `python main.py` opens the `PyQt5` window directly (`script/gui.py::AppState` + `build_app(state)`), no notebook/kernel involved.
 
+On a Mac it can also be opened as an app: `python tools/build_mac_app.py` puts `dutyshift.app` in
+`~/Applications` and a link on the Desktop. The app only launches this repo's `main.py` with the
+Python environment that built it, so code changes need no rebuild; moving the repo or changing the
+environment does. It has no terminal: output goes to `~/Library/Logs/dutyshift.log` (latest run only).
+
 `build_app` (`script/gui.py`) combines every stage into one window, all labels in Japanese. On
 top: the target month (defaults to next month, the one being prepared) and a **progress panel**
 (`script/progress.py::month_status`) — each stage of that month done / to do now / not yet, what
@@ -90,7 +95,8 @@ asks for confirmation first (`_confirm`):
 2. **調査 (Ask)** — `script/form.py::prepare_form`, builds the availability survey in one of two
    modes picked by a radio toggle on the tab (`mode='webapp'`, the default, or
    `mode='form'`). **Web app**: writes `dutyshift/result/<year>/<month>/webform.json` (dates,
-   duties, which section each doctor answers, and each doctor's starting answer — slots their
+   duties, which section and duties each doctor answers — `ect_subleader` doctors get ECT slots on
+   top of their section's — and each doctor's starting answer — slots their
    admin-kept weekly schedule, the `weekly` tab of `config/member`, rules out start as 不可,
    everything else 可; doctors only correct that calendar and mark 希望) and registers the
    month in `dutyshift/config/webform_index.json` (every doctor's permanent access token — one
@@ -134,12 +140,17 @@ asks for confirmation first (`_confirm`):
    `collect_availability` (**closes the survey first** — the web app's month gets `closed_at` in
    `webform_index.json` via `script/webform.py::set_webform_closed`, the Google Form stops
    accepting responses — then reads the answers into `availability.csv` & co., so what's
-   collected is final); `set_survey_open` (reopen, e.g. for a late answer, then collect again).
+   collected is final; an ECT candidate whose page had no ECT slots counts as 不可 and is named in
+   the log); `set_survey_open` (reopen, e.g. for a late answer, then collect again).
 4. **割当 (Assign)** — the month's roster as a grid (`script/helper.py::load_assign_view`: dates ×
    duties, doctors' names, per-doctor counts, warnings from `deviation_summary.csv`/
    `closeduty.csv`). Clicking a cell pins a doctor there (menu grouped by their answer ◎/○/×);
-   pins are written to `assign_manual.csv` (`write_manual_assign`) when the optimizer runs.
-   `script/assign.py::optimize_count_and_assign` runs the two-stage MILP. Its
+   pins are written to `assign_manual.csv` (`write_manual_assign`) when the optimizer runs. Two
+   pinned slots that overlap (`ll_avoid_adjacent`) lift that rule only if both are the same
+   doctor's, and only for them; the closeness rule (`dict_closeduty`) is lifted for everybody in a
+   stretch with 2+ pins, which months like January, with New Year filled by hand, need to be solvable.
+   `script/assign.py::optimize_count_and_assign` runs the two-stage MILP. Each run reads and logs
+   who leads ECT each day (`script/ect_leader.py`), to keep the leader's team out of ECT当番. Its
    hyperparameters (score-deviation weights, close-duty thresholds, `type_limit`, etc.) are
    editable widgets in a collapsed 詳細設定 section (`_CollapsibleBox`), labeled in Japanese.
    Both stages solve through `script/helper.py::make_solver` (CBC, log suppressed, search-time
@@ -216,6 +227,7 @@ old `lp_root`). Nothing under the Drive `dutyshift` folder is version-controlled
 | File | Role |
 |---|---|
 | `main.py` | Entry point; opens the `PyQt5` window (`script/gui.py::AppState` + `build_app(state)`). |
+| `tools/build_mac_app.py` | Builds `dutyshift.app` (icon, `Info.plist`, and the launcher compiled from `tools/mac_launcher.c`). |
 | `script/gui.py` | `PyQt5` GUI layer (Japanese): `AppState` (shared widgets + cross-panel state, loads `config.local.json` once), the target-month/progress panel, one `build_*_panel()` function per pipeline stage, `build_app()` combining them into the single window `main.py` shows, and the `_Worker`/`_run_async`/`_run_bg` background-thread machinery. Wires widgets to the functions below; contains no pipeline logic itself. |
 | `script/progress.py` | Where a month stands (`month_status`, for the progress panel) and the per-month `progress.json` record (`mark_progress`). |
 | `script/roster.py` | The 名簿 step: create the month's roster tab and check it before the survey. |
@@ -225,7 +237,8 @@ old `lp_root`). Nothing under the Drive `dutyshift` folder is version-controlled
 | `script/assign.py` | The Stage-2 assignment MILP (`build_assign_model`/`optimize_assign`) and orchestration (`optimize_count_and_assign`), including elastic infeasibility recovery. |
 | `script/form.py` | Builds the monthly availability survey: web app (via `script/webform.py`) or Google Form. |
 | `script/webform.py` | Web-app survey's Python side: reads the `weekly` tab, builds/publishes `webform.json`, keeps `webform_index.json` (tokens, months, `closed_at`), picks the link address (`survey_base_url`), drafts personal emails, reads `webform_response/*.json`. |
-| `gas/` | The web app itself (Google Apps Script: `Code.gs` + `index`/`style`/`app.html`), deployed by hand; `gas/build_page.py` builds the static page `web/index.html` doctors open (GitHub Pages); `gas/preview.py` renders it locally with sample data. See `gas/README.md`. |
+| `gas/` | The web app itself (Google Apps Script: `Code.gs` + `index`/`style`/`art`/`app.html`), deployed by hand; `gas/build_page.py` builds the static page `web/index.html` doctors open (GitHub Pages); `gas/preview.py` renders it locally with sample data. See `gas/README.md`. |
+| `tools/app_icon.py` | Draws the icon shared by the Mac app and the survey page; run it to rewrite the page's bookmark icons (`web/*.png`, committed). |
 | `web/index.html` | Generated by `gas/build_page.py`, committed, and published to GitHub Pages by `.github/workflows/pages.yml`. Don't edit by hand. |
 | `script/ect_leader.py` | Who leads ECT each day, whose team is kept out of ECT当番: Wed/Thu from an external hand-kept Google Sheet (`config.json`'s `id_ect_leader`), other weekdays from the roster's `ect_leader`. |
 | `script/swap.py` | Swap requests from the doctors' survey pages: builds/publishes `swap.json` (each slot's holder, 交代候補, on-call warnings), reads `swap_request/*.json`, and holds the on-call pairing rule and the 代理候補 rule shared with the calendar. |
@@ -270,7 +283,7 @@ old `lp_root`). Nothing under the Drive `dutyshift` folder is version-controlled
 - **Editing `gas/`**: Nothing deploys automatically on the Apps Script side. After changing
   `Code.gs` or an HTML file, it has to be pasted into the Apps Script editor and deployed by hand
   as a **new version of the existing deployment**, so the `/exec` URL in `url_webapp` stays the
-  same. After changing `index`/`style`/`app.html`, also re-run `python gas/build_page.py` and
+  same. After changing `index`/`style`/`art`/`app.html`, also re-run `python gas/build_page.py` and
   commit `web/index.html`; GitHub Pages updates once it reaches `main`. The page runs two ways:
   served by `doGet` with the payload embedded (old `/exec?t=` links), or static with the payload
   fetched through `doPost`. `gas/app.html::boot` handles both, so keep both working. The
