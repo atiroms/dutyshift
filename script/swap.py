@@ -17,8 +17,9 @@ for another doctor to take one. The two sides only share Drive files:
 Nothing is applied automatically: the 交代 tab (script/replace.py) shows the requests and the
 operator applies them.
 
-Months surveyed by Google Form have no personal pages; they keep using the standing swap-request
-Google Form (config.json's url_replace_form).
+Nothing links to the old standing swap-request Google Form any more; script/replace.py still reads
+it while config.json has a url_replace_form. Months surveyed by Google Form have no personal pages:
+their emails and calendar send doctors to the operator instead.
 """
 import datetime
 import pandas as pd
@@ -30,7 +31,7 @@ from script.drive_io import (
 from script.helper import duty_order, duty_jpn_labels
 from script.parameter import dict_duty_info, ll_avoid_adjacent
 from script.webform import (
-    FILENAME_INDEX, FILENAME_WEBFORM, norm_id_member, read_webform_tokens, survey_base_url, member_url,
+    FILENAME_INDEX, FILENAME_WEBFORM, norm_id_member,
 )
 
 FILENAME_SWAP = 'swap.json'
@@ -265,13 +266,6 @@ def publish_swap(services, dp, year_plan, month_plan, open_page=False, changed_a
 
 def utc_now_iso():
     return datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.000Z')
-
-
-def swap_urls(services, dp, dict_config, year_plan, month_plan):
-    """{id_member: personal URL opening this month's 変更申請 section}."""
-    url_base = survey_base_url(dict_config)
-    return {i: f'{member_url(url_base, token)}&ym={year_plan}{month_plan:02d}#swap'
-            for i, token in read_webform_tokens(services.drive, dp.id_config).items()}
 
 
 ###############################################################################

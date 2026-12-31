@@ -518,9 +518,8 @@ def ensure_member_sheet(service_drive, service_sheets, id_config, year_plan, mon
 def load_drive_config(service_drive, id_config):
     """Read dutyshift/config/config.json: id_calendar (target Google Calendar for "4. Notify" ->
     Publish to Calendar), l_email_extra_fixed (extra Bcc recipients for the "draft fixed
-    notification" button), url_replace_form (the standing swap-request Google Form: linked from
-    the emails and calendar of a month surveyed by Google Form, and read by the 交代 tab as long
-    as it is set -- see script/swap.py for the web-app way), and id_template_form (the empty
+    notification" button), url_replace_form (the old standing swap-request Google Form: read
+    by the 交代 tab as long as it is set, linked from nowhere any more -- see script/swap.py), and id_template_form (the empty
     settings-only Google Form each month's availability form is copied from -- see
     script/form.py::prepare_form). Wording lives on Drive only --
     there is no code-side default or seeding, same as load_email_template below. Raises
@@ -535,14 +534,12 @@ def load_drive_config(service_drive, id_config):
 
 
 # Each dutyshift/template/<name>.json entry is {'subject', 'body', 'button_label', ...}:
-# 'subject' and 'body' are str.format() templates. 'button_label'/'button_label_replace' are the
-# visible text of the HTML buttons script/parameter.py::str_email_button_html renders in place of
-# {button}/{button_replace} -- {button} links to the assignment Google Sheet, {button_replace} to
-# the doctor's own page for swap requests (script/notify.py::_draft_notification). Every caller
-# below passes all of {deadline}/{year}/{month}/{button}/{button_replace} regardless of which
-# ones its own subject/body actually references, so an admin can freely add/remove any of them on
-# Drive without a code change. Wording lives on Drive only -- there is no code-side default or
-# seeding; the file must already exist there.
+# 'subject' and 'body' are str.format() templates. 'button_label' is the visible text of the
+# HTML button script/parameter.py::str_email_button_html renders in place of {button} (linking to
+# the survey page or form, or to the assignment Google Sheet). Each caller passes its fields
+# whether or not the subject/body uses them, so an admin can add/remove any of those on Drive
+# without a code change. Wording lives on Drive only -- there is no code-side default or seeding;
+# the file must already exist there.
 def load_email_template(service_drive, id_template, name):
     """Read one email template (subject/body/button_label) from
     dutyshift/template/<name>.json. Called fresh on every button click (never cached across

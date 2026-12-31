@@ -218,19 +218,19 @@ both present is an error (trash the unused one). Both readers return the same sh
    `ver.<yyyymmdd>` (`_2`, `_3`, … on the same day), leaving earlier tabs alone because they may
    have been hand-edited. It overwrites the computed `score` tab.
 2. 確認依頼メール（暫定版）を下書き (`draft_dropin_notification`): the provisional-roster email,
-   linking to the sheet, with a correction deadline. Template `dropin`. For a web-app month it's
-   one personal draft per doctor, whose 変更申請 button opens that section of their own page
-   (`?t=…&ym=…#swap`), and it opens swap requests for the month (`publish_swap`). For a
-   Google-Form month it's one Bcc'd draft linking to the standing swap form.
+   linking to the sheet, with a correction deadline. Template `dropin`. One draft,
+   Bcc'd to every active doctor. It carries no swap-request link: the wording points doctors to
+   変更申請 on the page they used for the survey. Drafting it opens swap requests for the month
+   there (`publish_swap`).
 3. 変更内容を確認してカレンダーに公開: `preview_calendar` diffs the roster against the events
    already there (read-only). A dialog lists the additions, removals and changes, and only then
    does `update_calendar` publish the differences. The target calendar is `id_calendar` in
    `config.json`. Each event carries substitute-candidate info and says where to request a swap: the
-   doctor's own page (in words, never the personal link, since others can see the event), or the
-   Google Form's address for a Google-Form month. Existing events keep their old text.
+   doctor's own page, in words and never as a link (for a Google-Form month, which has no such
+   page: 当直係まで). Existing events keep their old text, so January 2027's still link to the old
+   swap form.
 4. 確定メールを下書き (`draft_fixed_notification`): the final-roster email, drafted the same way,
-   plus one draft without a personal link to `config.json`'s `l_email_extra_fixed`. Template
-   `fixed`.
+   Bcc'd also to `config.json`'s `l_email_extra_fixed`. Template `fixed`.
 
 **交代** (`build_replace_panel` → `script/replace.py`). This tab ignores the month selector. It
 covers this month and next month (`_swap_months`), whichever has a roster.
@@ -280,15 +280,15 @@ least-privilege scope list to `get_services`.
 | `script/gui.py` | 1665 | The PyQt5 GUI described above. It wires widgets to the functions below and holds no pipeline logic. |
 | `script/progress.py` | 186 | `month_status` (the progress panel's data, read-only) and the per-month `progress.json` record (`mark_progress`, best-effort). |
 | `script/roster.py` | 80 | `prepare_roster`: create and check the month's roster tab. |
-| `script/form.py` | 316 | `prepare_form`: calendar and duty slots, then the web-app or Google-Form survey, then the announcement draft. |
-| `script/webform.py` | 394 | The web app's Python side: `read_weekly_schedule`, `build_webform_spec`, `update_webform_index`, `set_webform_closed`, `publish_webform`, `survey_base_url`/`member_url`, `draft_personal_emails`, `read_webform_responses`, `read_webform_tokens`. |
-| `script/collect.py` | 374 | `survey_status`, `draft_reminder`, `collect_availability`, `set_survey_open`, and the Google-Form response parser `_parse_form_responses`. |
-| `script/assign.py` | 608 | The Stage-2 assignment MILP (`build_assign_model`/`optimize_assign`) and `optimize_count_and_assign` (both stages, infeasibility recovery, result export). |
-| `script/helper.py` | 1289 | Shared building blocks: <ul><li>`script/parameter.py` derivers: `duty_order`, `duty_jpn_labels`, `duty_time_table`, `class_duty_names`, `score_class_table`/`derive_score_class_constants`</li><li>`prep_calendar`</li><li>roster: `read_member`, `prep_member2`, `split_lim`, `member_sheet_name`, `ensure_member_sheet`</li><li>`load_drive_config`, `load_email_template`, `read_form_response` (shared Form-response reader)</li><li>`make_solver`, `warn_if_not_proven_optimal`</li><li>Stage 1 `optimize_count`</li><li>result extraction and scoring: `extract_assignment`, `extract_closeduty`, `convert_assignment`, `past_score`, `prep_assign_previous`</li><li>the 割当 grid: `load_assign_view`, `write_manual_assign`</li></ul> |
-| `script/notify.py` | 525 | `create_assignment_sheet`, `draft_dropin_notification`, `preview_calendar`, `update_calendar`, `draft_fixed_notification`, plus calendar helpers (`add_duty`, `delete_duty`, `list_duty`, `compare_event`). |
-| `script/replace.py` | 179 | `read_replacement_requests`, `check_replacement`, `check_swap_rules`, `replace_assignment`. |
+| `script/form.py` | 319 | `prepare_form`: calendar and duty slots, then the web-app or Google-Form survey, then the announcement draft. |
+| `script/webform.py` | 397 | The web app's Python side: `read_weekly_schedule`, `build_webform_spec`, `update_webform_index`, `set_webform_closed`, `publish_webform`, `survey_base_url`/`member_url`, `draft_personal_emails`, `read_webform_responses`, `read_webform_tokens`. |
+| `script/collect.py` | 387 | `survey_status`, `draft_reminder`, `collect_availability`, `set_survey_open`, and the Google-Form response parser `_parse_form_responses`. |
+| `script/assign.py` | 622 | The Stage-2 assignment MILP (`build_assign_model`/`optimize_assign`) and `optimize_count_and_assign` (both stages, infeasibility recovery, result export). |
+| `script/helper.py` | 1285 | Shared building blocks: <ul><li>`script/parameter.py` derivers: `duty_order`, `duty_jpn_labels`, `duty_time_table`, `class_duty_names`, `score_class_table`/`derive_score_class_constants`</li><li>`prep_calendar`</li><li>roster: `read_member`, `prep_member2`, `split_lim`, `member_sheet_name`, `ensure_member_sheet`</li><li>`load_drive_config`, `load_email_template`, `read_form_response` (shared Form-response reader)</li><li>`make_solver`, `warn_if_not_proven_optimal`</li><li>Stage 1 `optimize_count`</li><li>result extraction and scoring: `extract_assignment`, `extract_closeduty`, `convert_assignment`, `past_score`, `prep_assign_previous`</li><li>the 割当 grid: `load_assign_view`, `write_manual_assign`</li></ul> |
+| `script/notify.py` | 492 | `create_assignment_sheet`, `draft_dropin_notification`, `preview_calendar`, `update_calendar`, `draft_fixed_notification`, plus calendar helpers (`add_duty`, `delete_duty`, `list_duty`, `compare_event`). |
+| `script/replace.py` | 217 | `read_replacement_requests`, `check_replacement`, `check_swap_rules`, `replace_assignment`. |
 | `script/ect_leader.py` | 153 | Who leads ECT each day (`read_ect_leaders`): Wed/Thu from the hand-kept leader sheet, other weekdays from the roster. |
-| `script/swap.py` | 320 | Swap requests from the personal pages: `publish_swap`/`build_swap_spec` (`swap.json`), `read_swap_requests`, `swap_urls`; the shared rules `pairing_warnings` (on-call), `overlap_warnings` (duties too close, ECT当番) and `swap_candidates` (代理候補, also used by the calendar). |
+| `script/swap.py` | 314 | Swap requests from the personal pages: `publish_swap`/`build_swap_spec` (`swap.json`), `read_swap_requests`; the shared rules `pairing_warnings` (on-call), `overlap_warnings` (duties too close, ECT当番) and `swap_candidates` (代理候補, also used by the calendar). |
 | `script/drive_io.py` | 756 | The Drive data layer. <ul><li>OAuth: `get_credentials`, `get_services`, scope lists</li><li>folder resolution and caching: `DriveFolderCache`, `check_gdrive_path`, …</li><li>`read_csv`/`write_csv`, `read_member_matrix_csv`, `read_json`/`write_json`</li><li>Sheets: `read_gsheet`, `list_gsheet_tabs`, `copy_gsheet_tab`, `ensure_gsheet_tab`, `next_gsheet_tab_name`</li><li>`get_file_web_link`, `list_month_folders`</li><li>`month_folder_path`, `prep_drive_paths`</li></ul> No pipeline logic. |
 | `script/parameter.py` | 106 | Base data only (see [Data model](#data-model)): <ul><li>`dict_duty_info`, `dict_score_duty`, `dict_title_duty`, `dict_class_duty`, `dict_score_classes`</li><li>survey sections `l_form_section`, `l_title_ask_designation`/`l_title_ask_assign_twice`</li><li>`l_day_ect`, `ll_avoid_adjacent`, `l_title_fulltime`, `str_email_button_html`</li></ul> Google IDs, URLs and email wording live on Drive instead. |
 | `script/check.py` | 24 | Small availability sanity checks. |
@@ -630,8 +630,9 @@ dutyshift/
 Rules for this layout:
 - `config.json` and the templates are read fresh on every call (`load_drive_config`,
   `load_email_template`). There is no code-side default or seeding: a missing file is an error.
-  Templates may use `{deadline}`, `{year}`, `{month}`, `{button}`, `{button_replace}`, and in
-  web-app personal emails `{name}`.
+  Templates may use `{deadline}`, `{year}`, `{month}`, `{button}`, and in
+  the personal survey emails `{name}`. `{button_replace}` in an old roster template becomes plain
+  text saying where to request swaps.
 - `script/drive_io.py::month_folder_path(year, month)` is the single source of truth for the
   month-folder path, and `prep_drive_paths` resolves or creates it. Don't hand-build paths.
   `list_month_folders` walks the year/month hierarchy (skipping `replacement`) for cumulative
@@ -685,8 +686,8 @@ Once a month, for next month:
 3. While answers come in, watch the 回答状況 tab and send reminders.
 4. After the deadline, use 締め切って取り込む in the 回答状況 tab.
 5. In the 割当 tab, pin slots, tune and run the optimizer until the roster is right.
-6. In the 通知・公開 tab: update the sheet, send the provisional-roster emails (one per doctor; this
-   also opens swap requests on their pages), publish to the calendar, send the final emails.
+6. In the 通知・公開 tab: update the sheet, send the provisional-roster email (this also opens swap
+   requests on the doctors' pages), publish to the calendar, send the final email.
 7. Until the end of that month, apply swaps in the 交代 tab. It checks this month and next month
    together.
 
@@ -719,8 +720,7 @@ These are observations from reading the code, offered as a starting point for di
   uses keyed JSON.
 - **The old swap form is still live.** Calendar events published before swaps moved to the page (up
   to January 2027's) link to it, so it is read alongside the page. Once those months are over, delete
-  `url_replace_form` from `config.json` (unless Google-Form surveys are still used) and close the
-  form.
+  `url_replace_form` from `config.json` and close the form.
 - **Months before `progress.json`.** Steps with no file of their own show as 記録なし for months
   processed before the record existed. The re-optimize guard treats such months as "provisional
   roster already sent" to be safe.

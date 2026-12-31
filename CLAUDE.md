@@ -47,8 +47,8 @@ deliberately, don't let installs silently drift. Core libraries actually importe
   notification emails: survey announcement, reminder, provisional roster and final roster. See
   `script/form.py::prepare_form`, `script/collect.py::draft_reminder` (with the web app, both
   draft one personal email per doctor via `script/webform.py::draft_personal_emails`), and
-  `script/notify.py::draft_dropin_notification`/`draft_fixed_notification` (likewise one personal
-  email per doctor for a web-app month, via `_draft_notification`).
+  `script/notify.py::draft_dropin_notification`/`draft_fixed_notification` (one Bcc'd
+  draft each, via `_draft_notification`).
 - Survey web app (`gas/`, no Python dependency): Google Apps Script (`Code.gs`), deployed by
   hand, serves as a JSON API. Doctors open a static copy of its page on GitHub Pages
   (`web/index.html`, built by `gas/build_page.py`, deployed by `.github/workflows/pages.yml` on
@@ -162,16 +162,14 @@ asks for confirmation first (`_confirm`):
    time, each run adds a roster tab `ver.<yyyymmdd>` (`_2`, `_3`, … on the same day) rather than
    touching one that may have been hand-edited, and overwrites the computed `score` tab);
    `draft_dropin_notification` (drafts, never sends, the provisional-roster email linking to that
-   sheet, wording from `dutyshift/template/dropin.json`. Web-app month: one personal draft per
-   doctor whose `{button_replace}` opens the 変更申請 section of their own page, and swap requests
-   open there from this point, `script/swap.py::publish_swap`. Google-Form month: one Bcc'd draft
-   linking to the standing swap Google Form); calendar — `preview_calendar` (read-only diff against
+   sheet, wording from `dutyshift/template/dropin.json`. One draft, Bcc'd to
+   everyone; it carries no swap-request link, only words pointing to the doctor's own page, where
+   swap requests open from this point, `script/swap.py::publish_swap`); calendar — `preview_calendar` (read-only diff against
    the events already there) shown in a confirmation dialog, then `update_calendar` (publishes only
    the differences, target `id_calendar` read fresh from `dutyshift/config/config.json`; publishing
-   also opens swap requests, and events never contain a personal link, since others see them);
+   also opens swap requests, and events likewise say where to request in words, never a link);
    `draft_fixed_notification` (drafts, never sends, an email
-   announcing the finalized roster, drafted the same way; for a web-app month the extra recipients
-   get one separate draft without a personal link. They are configured in
+   announcing the finalized roster, drafted the same way, Bcc'd also to the extras configured in
    `dutyshift/config/config.json`'s `l_email_extra_fixed`, wording from
    `dutyshift/template/fixed.json`).
 6. **交代 (Replace)** — **independent of the month selector**: from the provisional roster until

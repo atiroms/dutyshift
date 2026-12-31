@@ -105,8 +105,8 @@ from the editor as above.
    doctor's own slots, each with a choice of who takes over and an on-call warning when 指定医 status
    changes. Requests land in `swap_request/<id_member>.json`; the 交代 tab lists them and applies the
    ones you tick. The old swap Google Form is still read for as long as `config.json` has
-   `url_replace_form`. Remove that key once nobody uses the form (it is still needed for a month
-   surveyed by Google Form).
+   `url_replace_form`. Nothing links to the form any more except calendar events up to
+   January 2027; remove that key once those are over.
 
 To revoke a URL (e.g. a link was forwarded by mistake), delete that doctor's entry from
 `members` in `webform_index.json`, then re-run Ask. They get a new token, and so a new URL.
