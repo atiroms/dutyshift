@@ -73,6 +73,11 @@ deliberately, don't let installs silently drift. Core libraries actually importe
 
 `main.py` is the entry point: `python main.py` opens the `PyQt5` window directly (`script/gui.py::AppState` + `build_app(state)`), no notebook/kernel involved.
 
+On a Mac it can also be opened as an app: `python tools/build_mac_app.py` puts `dutyshift.app` in
+`~/Applications` and a link on the Desktop. The app only launches this repo's `main.py` with the
+Python environment that built it, so code changes need no rebuild; moving the repo or changing the
+environment does. It has no terminal: output goes to `~/Library/Logs/dutyshift.log` (latest run only).
+
 `build_app` (`script/gui.py`) combines every stage into one window, all labels in Japanese. On
 top: the target month (defaults to next month, the one being prepared) and a **progress panel**
 (`script/progress.py::month_status`) — each stage of that month done / to do now / not yet, what
@@ -222,6 +227,7 @@ old `lp_root`). Nothing under the Drive `dutyshift` folder is version-controlled
 | File | Role |
 |---|---|
 | `main.py` | Entry point; opens the `PyQt5` window (`script/gui.py::AppState` + `build_app(state)`). |
+| `tools/build_mac_app.py` | Builds `dutyshift.app` (icon, `Info.plist`, and the launcher compiled from `tools/mac_launcher.c`). |
 | `script/gui.py` | `PyQt5` GUI layer (Japanese): `AppState` (shared widgets + cross-panel state, loads `config.local.json` once), the target-month/progress panel, one `build_*_panel()` function per pipeline stage, `build_app()` combining them into the single window `main.py` shows, and the `_Worker`/`_run_async`/`_run_bg` background-thread machinery. Wires widgets to the functions below; contains no pipeline logic itself. |
 | `script/progress.py` | Where a month stands (`month_status`, for the progress panel) and the per-month `progress.json` record (`mark_progress`). |
 | `script/roster.py` | The 名簿 step: create the month's roster tab and check it before the survey. |
