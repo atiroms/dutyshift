@@ -33,6 +33,9 @@
 # the answer and roster views) the same way, but without disabling buttons or capturing stdout
 # -- so a function passed to it must not print.
 #
+# How it all looks -- colours, style sheet, painted widgets -- is in script/theme.py. Panels carry no
+# how-to paragraphs: what a stage does beyond its button labels is behind its "?" (_help).
+#
 # build_app() also signs in to Google once, right after building the window (_start_google_signin),
 # requesting every scope any stage needs (script/drive_io.py::SCOPE_ALL), so no tab's own call
 # ever has to open a browser for consent.
@@ -42,13 +45,13 @@ import calendar, contextlib, datetime, sys, threading, traceback
 
 import jpholiday
 
-from PyQt5.QtCore import Qt, QDate, QThread, QTimer, QUrl, pyqtSignal
-from PyQt5.QtGui import QBrush, QColor, QDesktopServices, QFont, QFontDatabase, QTextCursor
+from PyQt5.QtCore import Qt, QDate, QEvent, QObject, QThread, QTimer, QUrl, pyqtSignal
+from PyQt5.QtGui import QBrush, QColor, QDesktopServices, QTextCursor
 from PyQt5.QtWidgets import (
-    QAbstractItemView, QButtonGroup, QComboBox, QDateEdit, QDoubleSpinBox, QFrame, QGridLayout,
-    QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QMainWindow, QMenu,
-    QMessageBox, QPushButton, QRadioButton, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem,
-    QTabWidget, QTextEdit, QVBoxLayout, QWidget,
+    QAbstractItemView, QAbstractSpinBox, QApplication, QButtonGroup, QComboBox, QDateEdit, QDoubleSpinBox, QFrame,
+    QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QMainWindow, QMenu, QMessageBox,
+    QProgressBar, QPushButton, QRadioButton, QScrollArea, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem,
+    QTabWidget, QTextEdit, QToolButton, QToolTip, QVBoxLayout, QWidget,
 )
 
 from script.parameter import (
@@ -61,7 +64,8 @@ from script.drive_io import (
     read_json, write_json, month_folder_path, list_month_folders, SCOPE_DRIVE_FORMS, SCOPE_ALL,
     n_retry_api,
 )
-from script.progress import month_status, read_progress
+from script import theme
+from script.progress import STAGES, month_status, read_progress
 from script.roster import prepare_roster
 from script.form import prepare_form
 from script.collect import collect_availability, survey_status, draft_reminder, set_survey_open
@@ -183,28 +187,20 @@ def _append_text(output, text):
     output.insertPlainText(text)
 
 
-_DICT_STATUS_STYLE = {
-    'ready':   'color: #888;',
-    'running': 'color: #b8860b; font-weight: bold;',
-    'done':    'color: #2e7d32; font-weight: bold;',
-    'failed':  'color: #c0392b; font-weight: bold;',
-}
 _DICT_STATUS_TEXT = {
-    'ready': '', 'running': '● 実行中…', 'done': '● 完了', 'failed': '● 失敗',
+    'ready': '', 'running': '実行中…', 'done': '✓ 完了', 'failed': '失敗',
 }
 
 
 def _make_status_label():
-    label = QLabel('')
-    label.setStyleSheet(_DICT_STATUS_STYLE['ready'])
-    return label
+    return _label('', 'ready')
 
 
 def _set_status(label, kind):
     if label is None:
         return
-    label.setStyleSheet(_DICT_STATUS_STYLE[kind])
     label.setText(_DICT_STATUS_TEXT[kind])
+    theme.set_kind(label, kind=kind)
 
 
 def _run_async(state, output, fn, on_success=None, status=None, clear=True):
@@ -255,33 +251,70 @@ def _run_bg(state, fn, on_success, on_failed=None):
     worker.start()
 
 
-def _confirm(state, title, text, ok_label='実行する'):
-    """A Yes/Cancel dialog in Japanese; True if confirmed."""
+def _message_box(state, title, text):
     box = QMessageBox(state.window)
     box.setWindowTitle(title)
-    box.setIcon(QMessageBox.Question)
-    box.setText(text)
+    box.setText(title)
+    box.setInformativeText(text)
+    return box
+
+
+def _confirm(state, title, text, ok_label='実行する'):
+    """A Yes/Cancel dialog in Japanese; True if confirmed."""
+    box = _message_box(state, title, text)
     button_ok = box.addButton(ok_label, QMessageBox.AcceptRole)
+    theme.set_kind(button_ok, kind='primary')
     box.addButton('キャンセル', QMessageBox.RejectRole)
     box.exec_()
     return box.clickedButton() is button_ok
 
 
 def _inform(state, title, text):
-    QMessageBox.information(state.window, title, text)
+    box = _message_box(state, title, text)
+    theme.set_kind(box.addButton('OK', QMessageBox.AcceptRole), kind='primary')
+    box.exec_()
 
 
-def _make_output(min_height=160):
+def _label(text, kind=None):
+    label = QLabel(text)
+    if kind:
+        label.setProperty('kind', kind)   # script/theme.py's style sheet selects on it
+    return label
+
+
+def _button(text, kind=None):
+    button = QPushButton(text)
+    if kind:
+        button.setProperty('kind', kind)
+    return button
+
+
+def _help(text):
+    """A small "?" that shows `text` on hover or click."""
+    button = QToolButton()
+    button.setText('?')
+    button.setProperty('kind', 'help')
+    button.setCursor(Qt.PointingHandCursor)
+    text = '<p>' + text + '</p>'   # rich text, so that a long tooltip wraps
+    button.setToolTip(text)
+    button.clicked.connect(lambda: QToolTip.showText(button.mapToGlobal(button.rect().bottomLeft()), text, button))
+    return button
+
+
+def _make_output(min_height=140):
+    """The log of a panel's actions; takes no room until there is something in it."""
     output = QTextEdit()
     output.setReadOnly(True)
-    output.setFont(QFontDatabase.systemFont(QFontDatabase.FixedFont))
     output.setMinimumHeight(min_height)
+    output.setVisible(False)
+    output.textChanged.connect(lambda: output.setVisible(not output.document().isEmpty()))
     return output
 
 
 def _action_row(*widgets):
     """Buttons (and status indicators), left-aligned in one row."""
     row = QHBoxLayout()
+    row.setSpacing(10)
     for widget in widgets:
         row.addWidget(widget)
     row.addStretch()
@@ -289,30 +322,20 @@ def _action_row(*widgets):
 
 
 def _panel(*items):
-    """A plain, unbordered container stacking `items` (widgets or layouts) vertically."""
+    """A plain, unbordered container stacking `items` (widgets or layouts) vertically. Tables and
+    logs share the room left over; without any, everything stays at the top."""
     widget = QWidget()
     layout = QVBoxLayout(widget)
-    layout.setContentsMargins(8, 8, 8, 8)
+    layout.setContentsMargins(18, 14, 18, 14)
+    layout.setSpacing(12)
     for item in items:
         if isinstance(item, (QHBoxLayout, QVBoxLayout, QGridLayout)):
             layout.addLayout(item)
         else:
-            layout.addWidget(item)
+            layout.addWidget(item, {QTableWidget: 3, QSplitter: 3, QTextEdit: 1}.get(type(item), 0))
+    if not any(isinstance(item, (QTableWidget, QSplitter)) for item in items):
+        layout.addStretch()
     return widget
-
-
-def _hint(text):
-    label = QLabel(text)
-    label.setWordWrap(True)
-    label.setStyleSheet('color: #555;')
-    return label
-
-
-def _hline():
-    line = QFrame()
-    line.setFrameShape(QFrame.HLine)
-    line.setStyleSheet('color: #ddd;')
-    return line
 
 
 def _labeled(text, widget):
@@ -320,7 +343,8 @@ def _labeled(text, widget):
     container = QWidget()
     layout = QVBoxLayout(container)
     layout.setContentsMargins(0, 0, 0, 0)
-    layout.addWidget(QLabel(text))
+    layout.setSpacing(6)
+    layout.addWidget(_label(text, 'title'))
     layout.addWidget(widget)
     return container
 
@@ -330,7 +354,9 @@ def _make_table(headers, stretch_last=True):
     table.setHorizontalHeaderLabels(headers)
     table.setEditTriggers(QAbstractItemView.NoEditTriggers)
     table.setSelectionMode(QAbstractItemView.NoSelection)
+    table.setShowGrid(False)
     table.verticalHeader().setVisible(False)
+    table.horizontalHeader().setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
     table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
     table.horizontalHeader().setStretchLastSection(stretch_last)
     return table
@@ -369,10 +395,10 @@ class _CollapsibleBox(QWidget):
 
     def __init__(self, title, parent=None):
         super().__init__(parent)
-        self._toggle = QPushButton(title)
+        self._toggle = _button('▸  ' + title, 'fold')
         self._toggle.setCheckable(True)
         self._toggle.setChecked(False)
-        self._toggle.setStyleSheet('text-align: left; padding: 4px 8px;')
+        self._toggle.toggled.connect(lambda opened: self._toggle.setText(('▾  ' if opened else '▸  ') + title))
         self._content = QWidget()
         self._content.setVisible(False)
         self._toggle.toggled.connect(self._content.setVisible)
@@ -385,27 +411,12 @@ class _CollapsibleBox(QWidget):
     def setContentLayout(self, layout):
         self._content.setLayout(layout)
 
-    def setTitle(self, title):
-        self._toggle.setText(title)
-
 
 def _jp_holiday_days(year, month):
     """Days of the month that are official Japanese national holidays (jpholiday)."""
     _, n_days = calendar.monthrange(year, month)
     return [day for day in range(1, n_days + 1)
             if jpholiday.is_holiday(datetime.date(year, month, day))]
-
-
-def _day_button_style(col):
-    """Stylesheet for one day-toggle button in a _CalendarSelector, colored by weekday column
-    (Sunday red, Saturday blue, weekdays neutral)."""
-    color = '#c0392b' if col == 0 else ('#2c6fbb' if col == 6 else '#333')
-    return (
-        'QPushButton { border: 1px solid #ccc; border-radius: 4px; background: white;'
-        ' color: ' + color + '; padding: 2px; }'
-        'QPushButton:checked { background: #fbe27a; border-color: #d9a520; color: #333; font-weight: bold; }'
-        'QPushButton:disabled { background: #f2f2f2; border-color: #eee; color: ' + color + '; }'
-    )
 
 
 class _CalendarSelector(QWidget):
@@ -421,12 +432,11 @@ class _CalendarSelector(QWidget):
         self._l_button = []      # every day button, locked ones included (all removed on rebuild)
         self._grid = QGridLayout(self)
         self._grid.setContentsMargins(0, 2, 0, 0)
-        self._grid.setSpacing(3)
+        self._grid.setSpacing(4)
         for col, label in enumerate(['日', '月', '火', '水', '木', '金', '土']):
             lbl = QLabel(label)
             lbl.setAlignment(Qt.AlignCenter)
-            color = '#c0392b' if col == 0 else ('#2c6fbb' if col == 6 else '#666')
-            lbl.setStyleSheet('font-weight: bold; color: ' + color + ';')
+            lbl.setStyleSheet('font-size: 12px; font-weight: 600; color: ' + {0: theme.SUN, 6: theme.SAT}.get(col, theme.MUTED))
             self._grid.addWidget(lbl, 0, col)
 
     def rebuild(self, year, month, l_default_selected=()):
@@ -444,8 +454,9 @@ class _CalendarSelector(QWidget):
             row, col = 1 + position // 7, position % 7
             btn = QPushButton(str(day))
             btn.setCheckable(True)
-            btn.setFixedSize(34, 26)
-            btn.setStyleSheet(_day_button_style(col))
+            btn.setFixedSize(38, 32)
+            btn.setProperty('kind', 'day')
+            btn.setProperty('wday', {0: 'sun', 6: 'sat'}.get(col, ''))
             if col in (0, 6) and self._lock_weekend:
                 btn.setChecked(True)
                 btn.setEnabled(False)
@@ -459,20 +470,14 @@ class _CalendarSelector(QWidget):
         return sorted(day for day, button in self._dict_button.items() if button.isChecked())
 
 
-def _coalesced(fn):
-    """A zero-arg callable that runs fn() once on the next event-loop turn, however many times
-    it is called before then -- both month combos change when a month button is pressed."""
-    pending = {'scheduled': False}
-
-    def schedule(*_):
-        if not pending['scheduled']:
-            pending['scheduled'] = True
-
-            def fire():
-                pending['scheduled'] = False
-                fn()
-            QTimer.singleShot(0, fire)
-    return schedule
+def _debounced(fn, msec=300):
+    """A callable that runs fn() once, msec after it was last called: both month combos change
+    when a month button is pressed, and ‹ › may be clicked several times in a row."""
+    timer = QTimer(QApplication.instance())
+    timer.setSingleShot(True)
+    timer.setInterval(msec)
+    timer.timeout.connect(fn)
+    return lambda *_: timer.start()
 
 
 def _this_month():
@@ -540,16 +545,10 @@ def _publish_calendar(state, output, l_preview, status=None, initial=False):
 ###############################################################################
 # Top: target month + progress panel
 ###############################################################################
-_STAGE_STYLE = {
-    'done':   'QPushButton { background: #e8f5e9; color: #2e7d32; border: 1px solid #a5d6a7; border-radius: 11px; padding: 3px 10px; }',
-    'active': 'QPushButton { background: #1a56db; color: white; border: 1px solid #1a56db; border-radius: 11px; padding: 3px 10px; font-weight: bold; }',
-    'todo':   'QPushButton { background: white; color: #999; border: 1px solid #ddd; border-radius: 11px; padding: 3px 10px; }',
-}
-_MONTH_BUTTON_ACTIVE_STYLE = 'background: #2e7d32; color: white; font-weight: bold; border-radius: 4px; padding: 3px 8px;'
-
-
 def build_common_params_panel(state):
     today = datetime.date.today()
+    # The selected month lives in these two combo boxes, read by every panel; they are not shown
+    # themselves, the header's own controls below set them.
     state.w_year = QComboBox()
     for year in range(today.year - 1, today.year + 3):
         state.w_year.addItem(str(year), year)
@@ -558,70 +557,99 @@ def build_common_params_panel(state):
         state.w_month.addItem(str(month), month)
 
     def _set_year_month(year, month):
-        state.w_year.setCurrentIndex(state.w_year.findData(year))
-        state.w_month.setCurrentIndex(state.w_month.findData(month))
+        if state.w_year.findData(year) >= 0:
+            state.w_year.setCurrentIndex(state.w_year.findData(year))
+            state.w_month.setCurrentIndex(state.w_month.findData(month))
     # The month being prepared is next month's: that's the default target.
     _set_year_month(*_next_month())
 
-    btn_this_month = QPushButton('今月（{}月）'.format(_this_month()[1]))
-    btn_next_month = QPushButton('翌月（{}月）'.format(_next_month()[1]))
+    # ---------------------------------------------------------------- month
+    label_year = _label('', 'year')
+    btn_month = _button('', 'month')
+    btn_month.setCursor(Qt.PointingHandCursor)
+    btn_month.setToolTip('対象月を選ぶ')
+    btn_previous, btn_following = _button('‹', 'nav'), _button('›', 'nav')
+    btn_this_month = _button('今月（{}月）'.format(_this_month()[1]), 'monthtab')
+    btn_next_month = _button('翌月（{}月）'.format(_next_month()[1]), 'monthtab')
+    btn_refresh = _button('↻', 'nav')
+    btn_refresh.setToolTip('この月の状況を読み込み直す')
+    art = theme.MonthArt()
+
+    def _step_month(step):
+        index = state.year_plan * 12 + state.month_plan - 1 + step
+        _set_year_month(index // 12, index % 12 + 1)
+
+    def _pick_month():
+        menu = QMenu(btn_month)
+        for i in range(state.w_year.count()):
+            year = state.w_year.itemData(i)
+            submenu = menu.addMenu('{}年'.format(year))
+            for month in range(1, 13):
+                submenu.addAction('{}月'.format(month)).triggered.connect(lambda _, y=year, m=month: _set_year_month(y, m))
+        menu.exec_(btn_month.mapToGlobal(btn_month.rect().bottomLeft()))
+    btn_month.clicked.connect(_pick_month)
+    btn_previous.clicked.connect(lambda: _step_month(-1))
+    btn_following.clicked.connect(lambda: _step_month(1))
     btn_this_month.clicked.connect(lambda: _set_year_month(*_this_month()))
     btn_next_month.clicked.connect(lambda: _set_year_month(*_next_month()))
-    btn_refresh = QPushButton('状況を更新')
 
-    label_target = QLabel('対象月')
-    label_target.setStyleSheet('font-weight: bold;')
-    row_month = QHBoxLayout()
-    row_month.addWidget(label_target)
-    row_month.addWidget(state.w_year)
-    row_month.addWidget(QLabel('年'))
-    row_month.addWidget(state.w_month)
-    row_month.addWidget(QLabel('月'))
-    row_month.addWidget(btn_this_month)
-    row_month.addWidget(btn_next_month)
-    row_month.addStretch()
-    row_month.addWidget(btn_refresh)
+    row_title = QHBoxLayout()
+    row_title.setSpacing(8)
+    row_title.addWidget(label_year, 0, Qt.AlignBottom)
+    row_title.addWidget(btn_month)
+    row_title.addSpacing(6)
+    row_title.addWidget(btn_previous)
+    row_title.addWidget(btn_following)
+    row_title.addStretch()
+    row_tab = QHBoxLayout()
+    row_tab.setSpacing(20)
+    row_tab.addWidget(btn_this_month)
+    row_tab.addWidget(btn_next_month)
+    row_tab.addStretch()
+    column_month = QVBoxLayout()
+    column_month.setSpacing(4)
+    column_month.addStretch()
+    column_month.addLayout(row_title)
+    column_month.addLayout(row_tab)
 
-    row_stage = QHBoxLayout()
-    row_stage.setSpacing(4)
-    label_next = QLabel('')
+    # ---------------------------------------------------------------- what to do next
+    label_next = _label('', 'next')
     label_next.setWordWrap(True)
-    label_warn = QLabel('')
-    label_warn.setWordWrap(True)
-    label_warn.setStyleSheet('color: #b45309; font-weight: bold;')
+    label_warn = _label('', 'warn')
     label_warn.setVisible(False)
+    column_next = QVBoxLayout()
+    column_next.setSpacing(6)
+    column_next.addStretch()
+    column_next.addWidget(_label('次にすること', 'eyebrow'))
+    column_next.addWidget(label_next)
+    column_next.addWidget(label_warn, 0, Qt.AlignLeft)
+    column_next.addStretch()
 
-    def _clear_stages():
-        while row_stage.count():
-            item = row_stage.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+    column_art = QVBoxLayout()
+    column_art.addWidget(art, 0, Qt.AlignRight)
+
+    row_top = QHBoxLayout()
+    row_top.setSpacing(28)
+    row_top.addLayout(column_month, 3)
+    row_top.addLayout(column_next, 4)
+    row_top.addLayout(column_art)
+    row_stage = QHBoxLayout()
+    row_stage.setSpacing(6)
 
     def _render(st):
-        _clear_stages()
+        while row_stage.count():
+            row_stage.takeAt(0).widget().deleteLater()
         for i, stage in enumerate(st['stages']):
-            if i:
-                arrow = QLabel('›')
-                arrow.setStyleSheet('color: #bbb;')
-                row_stage.addWidget(arrow)
-            text = ('✓ ' if stage['state'] == 'done' else '') + stage['label']
-            if stage['detail']:
-                text += '  ' + stage['detail']
-            chip = QPushButton(text)
-            chip.setStyleSheet(_STAGE_STYLE[stage['state']])
-            chip.setCursor(Qt.PointingHandCursor)
+            chip = theme.StageButton(i + 1, stage['label'], stage['detail'], stage['state'], st['month'])
             chip.clicked.connect(lambda _, key=stage['tab']: state.goto_tab(key))
             row_stage.addWidget(chip)
-        row_stage.addStretch()
-        label_next.setText('次にすること：' + st['next'])
-        label_warn.setText('\n'.join('⚠ ' + w for w in st['warnings']))
+        label_next.setText(st['next'])
+        label_warn.setText('\n'.join(st['warnings']))
         label_warn.setVisible(bool(st['warnings']))
 
     def refresh():
         year, month = state.year_plan, state.month_plan
-        btn_this_month.setStyleSheet(_MONTH_BUTTON_ACTIVE_STYLE if (year, month) == _this_month() else '')
-        btn_next_month.setStyleSheet(_MONTH_BUTTON_ACTIVE_STYLE if (year, month) == _next_month() else '')
-        label_next.setText(_ym_label(year, month) + ' の状況を確認しています…')
+        label_next.setText('状況を確認しています…')
 
         def ok(st):
             state.dict_status[st['ym']] = st
@@ -631,23 +659,39 @@ def build_common_params_panel(state):
         def ng(tb):
             sys.stderr.write(tb)
             if (year, month) == (state.year_plan, state.month_plan):
-                label_next.setText('状況を取得できませんでした（「状況を更新」で再試行）。')
+                label_next.setText('状況を取得できませんでした（右の ↻ で再試行）。')
         _run_bg(state, lambda: month_status(state.config, year, month), ok, ng)
 
-    _schedule_refresh = _coalesced(refresh)
-    state.w_year.currentIndexChanged.connect(_schedule_refresh)
-    state.w_month.currentIndexChanged.connect(_schedule_refresh)
+    def _show_month():
+        """The parts of the header that are known without asking Drive."""
+        year, month = state.year_plan, state.month_plan
+        label_year.setText(str(year))
+        btn_month.setText('{}月'.format(month))
+        art.set_month(month)
+        theme.set_kind(btn_this_month, current=(year, month) == _this_month())
+        theme.set_kind(btn_next_month, current=(year, month) == _next_month())
+        _render(state.status or {'month': month, 'next': '状況を確認しています…', 'warnings': [], 'stages': [
+            {'label': label, 'tab': tab, 'state': 'todo', 'detail': ''} for _, label, tab, _ in STAGES]})
+    _show_month()
+
+    _schedule_refresh = _debounced(refresh)
+    for combo in (state.w_year, state.w_month):
+        combo.currentIndexChanged.connect(_show_month)
+        combo.currentIndexChanged.connect(_schedule_refresh)
     btn_refresh.clicked.connect(refresh)
     state.refresh_progress = refresh
 
     container = QWidget()
+    container.setObjectName('header')
     layout = QVBoxLayout(container)
-    layout.setContentsMargins(8, 6, 8, 0)
-    layout.addLayout(row_month)
-    layout.addLayout(row_stage)
-    layout.addWidget(label_next)
-    layout.addWidget(label_warn)
-    layout.addWidget(_hline())
+    layout.setContentsMargins(16, 12, 16, 24)
+    layout.setSpacing(12)
+    layout.addLayout(row_top)
+    row_bottom = QHBoxLayout()
+    row_bottom.setSpacing(10)
+    row_bottom.addLayout(row_stage, 1)
+    row_bottom.addWidget(btn_refresh)
+    layout.addLayout(row_bottom)
     return container
 
 
@@ -655,11 +699,10 @@ def build_common_params_panel(state):
 # 名簿: prepare and check the month's roster tab before the survey uses it
 ###############################################################################
 def build_roster_panel(state):
-    hint = _hint(
-        '調査の前に、対象月の名簿（名簿シートの member_yyyymm タブ）を用意して確認します。タブがなければ前月の名簿から'
-        '作成します（すでにあるタブは上書きしません）。新しく入った先生・辞めた先生、職名、メールアドレスは名簿シートで'
-        '直してから、もう一度チェックしてください。')
-    button = QPushButton('名簿を用意してチェック')
+    help_roster = _help(
+        '対象月の名簿（名簿シートの member_yyyymm タブ）を確認します。タブがなければ前月の名簿から作成します（すでにある'
+        'タブは上書きしません）。先生の出入り、職名、メールアドレスは名簿シートで直してから、もう一度チェックしてください。')
+    button = _button('名簿を用意してチェック', 'primary')
     btn_open = QPushButton('名簿シートを開く')
     btn_open.setEnabled(False)
     status = _make_status_label()
@@ -667,7 +710,7 @@ def build_roster_panel(state):
     label_issues = QLabel('')
     label_issues.setWordWrap(True)
     table = _make_table(['氏名', '職名', '調査の区分', '週間スケジュール', 'メール'])
-    output = _make_output(80)
+    output = _make_output()
     link = {'url': None}
 
     def on_click():
@@ -677,21 +720,21 @@ def build_roster_panel(state):
             link['url'] = result['url']
             btn_open.setEnabled(bool(result['url']))
             rows = [[r['name'], r['title'], r['section'], r['weekly'], r['email'] or '（なし）'] for r in result['rows']]
-            colors = [QColor('#999') if r['section'] == '（対象外）' else (QColor('#b45309') if r['weekly'] == '未登録' or not r['email'] else None)
+            colors = [QColor(theme.MUTED) if r['section'] == '（対象外）' else (QColor(theme.WARN) if r['weekly'] == '未登録' or not r['email'] else None)
                       for r in result['rows']]
             _fill_table(table, rows, colors)
             head = '{}：在籍 {} 名、うち調査対象 {} 名。'.format(result['tab'], len(result['rows']), result['n_target'])
             if result['issues']:
-                label_issues.setStyleSheet('color: #b45309;')
+                theme.set_kind(label_issues, kind='warn')
                 label_issues.setText(head + '\n' + '\n'.join('⚠ ' + i for i in result['issues']))
             else:
-                label_issues.setStyleSheet('color: #2e7d32;')
+                theme.set_kind(label_issues, kind='ok')
                 label_issues.setText(head + '問題は見つかりませんでした。「調査」タブで公開できます。')
         _run_async(state, output, lambda: prepare_roster(state.config, year_plan, month_plan), apply, status)
     button.clicked.connect(on_click)
     btn_open.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(link['url'])) if link['url'] else None)
 
-    return _panel(hint, _action_row(button, btn_open, status), label_issues, table, output)
+    return _panel(_action_row(button, btn_open, help_roster, status), label_issues, table, output)
 
 
 ###############################################################################
@@ -738,7 +781,7 @@ def build_form_panel(state):
     group_mode.addButton(w_mode_webapp)
     group_mode.addButton(w_mode_form)
 
-    button = QPushButton('希望調査を公開して、案内メールを下書き')
+    button = _button('希望調査を公開して、案内メールを下書き', 'primary')
     status = _make_status_label()
     output = _make_output()
     state.l_button.append(button)
@@ -753,6 +796,9 @@ def build_form_panel(state):
                 '公開すると、対象の先生はすぐに回答できるようになります。案内メールは下書きだけ作成します（送信はしません）。').format(
             _ym_label(year_plan, month_plan), 'Web アプリ' if mode == 'webapp' else 'Google Form', str_deadline,
             '、'.join(str(d) for d in l_holiday) or 'なし（土日のみ）', '、'.join(str(d) for d in l_date_ect_cancel) or 'なし')
+        if (state.status or {}).get('flags', {}).get('mode'):
+            text += ('\n\n【この月はすでに公開済みです】\n調査の内容を作り直します。締め切っていた場合は受付が再開されます。'
+                     'すでに届いた回答は残ります。')
         if not _confirm(state, '希望調査の公開', text, '公開する'):
             return
 
@@ -764,58 +810,64 @@ def build_form_panel(state):
         _run_async(state, output, run, status=status)
     button.clicked.connect(on_click)
 
-    hint = _hint('「名簿」タブで名簿を確認してから公開してください。同じ月をもう一度公開すると、調査の内容が作り直され、'
-                 '締め切っていた場合は受付が再開されます（すでに届いた回答は残ります）。')
-    row_mode = QHBoxLayout()
-    label_mode = QLabel('方式')
-    label_mode.setStyleSheet('font-weight: bold;')
-    row_mode.addWidget(label_mode)
-    row_mode.addWidget(w_mode_webapp)
-    row_mode.addWidget(w_mode_form)
-    row_mode.addStretch()
+    seg_mode = QFrame()
+    seg_mode.setProperty('kind', 'seg')
+    layout_mode = QHBoxLayout(seg_mode)
+    layout_mode.setContentsMargins(3, 3, 3, 3)
+    layout_mode.setSpacing(2)
+    layout_mode.addWidget(w_mode_webapp)
+    layout_mode.addWidget(w_mode_form)
 
-    row_deadline = QHBoxLayout()
-    label_deadline = QLabel('回答締切')
-    label_deadline.setStyleSheet('font-weight: bold;')
-    row_deadline.addWidget(label_deadline)
-    row_deadline.addWidget(w_deadline)
-    row_deadline.addStretch()
+    grid_field = QGridLayout()
+    grid_field.setHorizontalSpacing(20)
+    grid_field.setVerticalSpacing(12)
+    for i, (text, widget) in enumerate([('方式', seg_mode), ('回答締切', w_deadline)]):
+        grid_field.addWidget(_label(text, 'title'), i, 0)
+        grid_field.addWidget(widget, i, 1, Qt.AlignLeft)
+    grid_field.setColumnStretch(2, 1)
 
     row_calendar = QHBoxLayout()
-    row_calendar.addWidget(_labeled('祝日（土日は自動）', state.w_holiday), 0, Qt.AlignTop)
+    row_calendar.setSpacing(48)
+    row_calendar.addWidget(_labeled('祝日', state.w_holiday), 0, Qt.AlignTop)
     row_calendar.addWidget(_labeled('ECT 中止日', state.w_ect_cancel), 0, Qt.AlignTop)
     row_calendar.addStretch()
 
-    return _panel(hint, row_mode, row_deadline, row_calendar, _action_row(button, status), output)
+    return _panel(grid_field, row_calendar, _action_row(button, status), output)
 
 
 ###############################################################################
 # 回答状況: who has answered, reminders, close & collect, reopen
 ###############################################################################
 def build_collect_panel(state):
-    label_summary = QLabel('「回答状況を更新」を押すと、先生ごとの回答状況を表示します。')
+    label_summary = _label('', 'title')
     label_summary.setWordWrap(True)
+    bar = QProgressBar()
+    bar.setTextVisible(False)
+    bar.setVisible(False)
     btn_refresh = QPushButton('回答状況を更新')
     btn_remind = QPushButton('未回答の先生にリマインダーを下書き')
-    btn_collect = QPushButton('締め切って取り込む')
+    btn_collect = _button('締め切って取り込む', 'primary')
     btn_reopen = QPushButton('受付を再開')
     status = _make_status_label()
     state.l_button += [btn_refresh, btn_remind, btn_collect, btn_reopen]
     table = _make_table(['氏名', '回答', '提出日時', '◎ 希望', '× 不可', 'ご意見'])
     table.setWordWrap(True)
-    output = _make_output(100)
+    output = _make_output()
     loaded = {'ym': None, 'status': None}
 
     def _render(result):
         loaded['status'] = result
         mode = 'Web アプリ' if result['mode'] == 'webapp' else 'Google Form'
         state_text = {True: '受付中', False: '締切済み', None: '受付状態不明'}[result['is_open']]
-        label_summary.setText('{}・{}・締切 {}・回答 {}/{}'.format(
-            mode, state_text, result['deadline'] or '未設定', result['n_answer'], result['n_target']))
+        label_summary.setText('回答 {} / {}　　{}・締切 {}・{}'.format(
+            result['n_answer'], result['n_target'], state_text, result['deadline'] or '未設定', mode))
+        bar.setRange(0, max(result['n_target'], 1))
+        bar.setValue(result['n_answer'])
+        bar.setVisible(True)
         rows = [[r['name'], '回答済み' if r['answered'] else '未回答', r['submitted_at'],
                  '' if r['n_want'] is None else r['n_want'], '' if r['n_ng'] is None else r['n_ng'], r['request']]
                 for r in sorted(result['rows'], key=lambda r: r['answered'])]
-        colors = [None if r['answered'] else QColor('#c0392b') for r in sorted(result['rows'], key=lambda r: r['answered'])]
+        colors = [None if r['answered'] else QColor(theme.ERROR) for r in sorted(result['rows'], key=lambda r: r['answered'])]
         _fill_table(table, rows, colors)
 
     def load(year_plan=None, month_plan=None):
@@ -832,6 +884,7 @@ def build_collect_panel(state):
             loaded['ym'] = None
             if ym == state.ym:
                 table.setRowCount(0)
+                bar.setVisible(False)
                 last = tb.strip().splitlines()[-1]
                 label_summary.setText('回答状況を読み込めませんでした：' + last.split(': ', 1)[-1])
         _run_bg(state, lambda: survey_status(state.config, year_plan, month_plan, dict_jpnday), ok, ng)
@@ -870,10 +923,10 @@ def build_collect_panel(state):
     btn_remind.clicked.connect(on_remind)
     btn_collect.clicked.connect(on_collect)
     btn_reopen.clicked.connect(on_reopen)
-    panel = _panel(_hint('締切前は「リマインダーを下書き」で未回答の先生に催促できます。締切後に「締め切って取り込む」を'
-                         '押すと、受付を止めてから回答を取り込みます（取り込んだあとに回答が変わることはありません）。'),
-                   _action_row(btn_refresh, btn_remind, btn_collect, btn_reopen, status),
-                   label_summary, table, output)
+    panel = _panel(_action_row(btn_refresh, btn_remind, btn_collect, btn_reopen,
+                               _help('「締め切って取り込む」は、受付を止めてから回答を取り込みます。取り込んだあとに回答が'
+                                     '変わることはありません。リマインダーは下書きだけ作成します（送信はしません）。'), status),
+                   label_summary, bar, table, output)
     panel.on_shown = on_shown
     return panel
 
@@ -959,11 +1012,8 @@ def _load_last_month_solver_params(state):
 # 割当: the roster grid (click a cell to fix a doctor there), counts, warnings, and the
 # optimizer with its settings
 ###############################################################################
-_COLOR_PIN = QColor('#dbeafe')
-_COLOR_SKIPPED = QColor('#fde2e2')
-_COLOR_NOSLOT = QColor('#f2f2f2')
-_COLOR_HOLIDAY = QColor('#c0392b')
-_DICT_AV_MARK = {2: '◎', 1: '○', 0: '×'}
+
+_DICT_AV_MARK = {2: '◎ 希望', 1: '○ 可', 0: '× 不可'}
 
 
 def build_assign_panel(state):
@@ -1115,18 +1165,23 @@ def build_assign_panel(state):
     btn_load_last_month.clicked.connect(on_load_last_month)
 
     advanced_content = QVBoxLayout()
+    advanced_content.setContentsMargins(4, 14, 4, 4)
+    advanced_content.setSpacing(8)
     advanced_content.addLayout(_action_row(w_preset_select, btn_load_preset, btn_load_last_month, w_preset_name, btn_save_preset))
     advanced_content.addWidget(label_preset)
-    advanced_content.addWidget(QLabel('<b>担当の点数の偏りをどれだけ嫌うか</b>（大きいほど均等に）'))
+    advanced_content.addWidget(_label('担当の点数の偏りをどれだけ嫌うか（大きいほど均等に）', 'title'))
     advanced_content.addLayout(grid_score)
-    advanced_content.addWidget(QLabel('<b>同じ先生の担当の間隔</b>'))
+    advanced_content.addSpacing(12)
+    advanced_content.addWidget(_label('同じ先生の担当の間隔', 'title'))
     advanced_content.addLayout(grid_close)
-    advanced_content.addWidget(QLabel('<b>それぞれをどれだけ避けるか（重み）</b>'))
+    advanced_content.addSpacing(12)
+    advanced_content.addWidget(_label('それぞれをどれだけ避けるか（重み）', 'title'))
     advanced_content.addLayout(grid_objective)
+    advanced_content.addSpacing(12)
     advanced_content.addWidget(_labeled('先生ごとの回数の上限・下限（名簿で指定）の扱い', w_type_limit))
     advanced_content.addWidget(_labeled('常勤の先生を必ず入れる枠', w_fulltime))
     advanced_content.addWidget(_labeled('割り当てない枠', w_skip))
-    advanced = _CollapsibleBox('▸ 詳細設定（最適化のパラメータ・プリセット）'
+    advanced = _CollapsibleBox('詳細設定（最適化のパラメータ・プリセット）'
                                + ('' if _dict_solver_defaults else '　※前月の設定が見つからないため既定値'))
     advanced.setContentLayout(advanced_content)
 
@@ -1136,15 +1191,21 @@ def build_assign_panel(state):
     grid = QTableWidget(0, 0)
     grid.setEditTriggers(QAbstractItemView.NoEditTriggers)
     grid.setSelectionMode(QAbstractItemView.NoSelection)
+    grid.setShowGrid(False)
+    grid.setProperty('kind', 'roster')
+    grid.setCursor(Qt.PointingHandCursor)
     grid.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-    grid.verticalHeader().setDefaultSectionSize(22)
+    grid.verticalHeader().setSectionResizeMode(QHeaderView.Fixed)
+    grid.verticalHeader().setDefaultSectionSize(30)
+    slot_delegate = theme.SlotDelegate(grid)
+    grid.setItemDelegate(slot_delegate)
     table_count = _make_table(['氏名', '回数', '担当'])
     list_warn = QListWidget()
     list_warn.setWordWrap(True)
-    label_view = QLabel('「割当を読み込む」を押すと、この月の割当を表示します。')
+    label_view = _label('', 'muted')
     label_view.setWordWrap(True)
     label_pin = QLabel('')
-    btn_clear_pins = QPushButton('固定をすべて外す')
+    btn_clear_pins = _button('固定をすべて外す', 'ghost')
 
     def _cell_layout(data):
         l_duty = sorted({s['duty'] for s in data['slots']}, key=lambda d: _DICT_DUTY_ORDER.get(d, 99))
@@ -1159,45 +1220,52 @@ def build_assign_panel(state):
         l_duty, l_date = _cell_layout(data)
         dict_slot = {s['date_duty']: s for s in data['slots']}
         set_holiday = {s['date'] for s in data['slots'] if s['holiday']}
+        slot_delegate.month = month
         grid.clear()
         grid.setColumnCount(len(l_duty))
         grid.setRowCount(len(l_date))
         grid.setHorizontalHeaderLabels([_DICT_DUTY_JPN.get(d, d) for d in l_duty])
         for i, date in enumerate(l_date):
             header = QTableWidgetItem(_date_label(year, month, date))
-            if date in set_holiday:
-                header.setForeground(QBrush(_COLOR_HOLIDAY))
+            if datetime.date(year, month, date).weekday() == 5:
+                header.setForeground(QBrush(QColor(theme.SAT)))
+            elif date in set_holiday:
+                header.setForeground(QBrush(QColor(theme.SUN)))
             grid.setVerticalHeaderItem(i, header)
             for j, duty in enumerate(l_duty):
                 date_duty = str(date) + '_' + duty
-                item = QTableWidgetItem('')
-                item.setTextAlignment(Qt.AlignCenter)
-                if date_duty not in dict_slot:
-                    item.setBackground(QBrush(_COLOR_NOSLOT))
-                elif date_duty in pins:
-                    item.setText('📌 ' + data['members'].get(pins[date_duty], {}).get('name', str(pins[date_duty])))
-                    item.setBackground(QBrush(_COLOR_PIN))
-                    font = QFont()
-                    font.setBold(True)
-                    item.setFont(font)
-                else:
+                item = QTableWidgetItem()
+                if date_duty in dict_slot:
                     id_member, status_slot = data['assign'].get(date_duty, (None, None))
-                    if status_slot == 'skipped':
-                        item.setText('未定')
-                        item.setBackground(QBrush(_COLOR_SKIPPED))
-                    elif id_member is not None:
-                        item.setText(data['members'].get(id_member, {}).get('name', str(id_member)))
-                        mark = _DICT_AV_MARK.get(data['availability'].get(date_duty, {}).get(id_member))
-                        if mark:
-                            item.setToolTip('この先生の回答：' + mark)
+                    pinned = date_duty in pins
+                    if pinned:
+                        id_member = pins[date_duty]
+                    answer = data['availability'].get(date_duty, {}).get(id_member)
+                    slot = {'text': '', 'answer': answer, 'state': 'empty', 'pinned': pinned}
+                    if id_member is not None:
+                        slot.update(state='assigned', text=data['members'].get(id_member, {}).get('name', str(id_member)))
+                    elif status_slot == 'skipped':
+                        slot.update(state='skipped', text='未定')
+                    item.setData(theme.SlotDelegate.ROLE, slot)
+                    tip = [slot['text']] if slot['text'] else []
+                    if answer in _DICT_AV_MARK:
+                        tip.append('この先生の回答：' + _DICT_AV_MARK[answer])
+                    if pinned:
+                        tip.append('固定中')
+                    item.setToolTip('\n'.join(tip))
                 grid.setItem(i, j, item)
-        label_pin.setText('固定 {} 件（最適化の実行時に保存されます）'.format(len(pins)) if pins else '')
+        label_pin.setText('固定 {} 件（最適化の実行時に保存）'.format(len(pins)) if pins else '')
         btn_clear_pins.setVisible(bool(pins))
+
+    def show_note(text):
+        label_view.setText(text)
+        label_view.setVisible(bool(text))
+    show_note('')
 
     def load(year_plan=None, month_plan=None):
         year_plan, month_plan = year_plan or state.year_plan, month_plan or state.month_plan
         ym = '{:04d}{:02d}'.format(year_plan, month_plan)
-        label_view.setText(_ym_label(year_plan, month_plan) + ' の割当を読み込んでいます…')
+        show_note('割当を読み込んでいます…')
         if view['ym'] != ym:
             view['ym'], view['data'] = None, None
             grid.clear()
@@ -1220,11 +1288,11 @@ def build_assign_panel(state):
             list_warn.clear()
             list_warn.addItems(data['warnings'] or ['（警告はありません）'])
             if data['assign']:
-                label_view.setText(_ym_label(year_plan, month_plan) + ' の割当。枠をクリックすると、その枠に入れる先生を固定できます。')
+                show_note('')
             elif data['availability']:
-                label_view.setText(_ym_label(year_plan, month_plan) + ' はまだ割り当てていません。枠をクリックして先生を固定してから、「最適化を実行」を押してください。')
+                show_note('まだ割り当てていません。入れたい先生を枠で固定してから、「最適化を実行」を押してください。')
             else:
-                label_view.setText(_ym_label(year_plan, month_plan) + ' はまだ回答を取り込んでいません（「回答状況」タブ）。')
+                show_note('まだ回答を取り込んでいません（「回答状況」タブ）。')
 
         def ng(tb):
             view['ym'], view['data'] = None, None
@@ -1232,7 +1300,7 @@ def build_assign_panel(state):
                 grid.clear()
                 grid.setRowCount(0)
                 grid.setColumnCount(0)
-                label_view.setText(_ym_label(year_plan, month_plan) + ' の割当はまだ表示できません（希望調査を公開すると枠ができます）。')
+                show_note('まだ表示できません（希望調査を公開すると枠ができます）。')
         _run_bg(state, lambda: load_assign_view(state.config, year_plan, month_plan), ok, ng)
 
     def on_cell(row, col):
@@ -1274,9 +1342,9 @@ def build_assign_panel(state):
 
     # ---------------------------------------------------------------- run
     button_load = QPushButton('割当を読み込む')
-    button = QPushButton('最適化を実行')
+    button = _button('最適化を実行', 'primary')
     status = _make_status_label()
-    output = _make_output(120)
+    output = _make_output()
     state.l_button += [button_load, button]
     button_load.clicked.connect(lambda: load())
 
@@ -1348,10 +1416,15 @@ def build_assign_panel(state):
     splitter.addWidget(right)
     splitter.setStretchFactor(0, 3)
     splitter.setStretchFactor(1, 2)
-    splitter.setMinimumHeight(360)
+    splitter.setHandleWidth(20)
+    right.setHandleWidth(14)
+    splitter.setMinimumHeight(380)
 
-    panel = _panel(_action_row(button_load, button, status), label_view,
-                   _action_row(label_pin, btn_clear_pins), splitter, advanced, output)
+    panel = _panel(_action_row(button_load, button,
+                               _help('枠をクリックすると、その枠に入れる先生を固定できます。色と記号はその先生の回答です'
+                                     '（◎ 希望・○ 可・× 不可）。オレンジの囲みは固定した枠です。'),
+                               status, label_pin, btn_clear_pins),
+                   label_view, splitter, advanced, output)
     btn_clear_pins.setVisible(False)
 
     def on_shown():
@@ -1367,12 +1440,12 @@ def build_assign_panel(state):
 def build_notify_panel(state):
     btn_sheet = QPushButton('調整結果シートを更新')
     btn_open_sheet = QPushButton('シートを開く')
-    btn_dropin = QPushButton('確認依頼メール（暫定版）を下書き')
+    btn_dropin = QPushButton('メールを下書き')
     w_deadline_dropin = QDateEdit(QDate.currentDate().addDays(3))
     w_deadline_dropin.setCalendarPopup(True)
     w_deadline_dropin.setDisplayFormat('yyyy/MM/dd')
-    btn_calendar = QPushButton('変更内容を確認してカレンダーに公開')
-    btn_fixed = QPushButton('確定メールを下書き')
+    btn_calendar = QPushButton('変更内容を確認して公開')
+    btn_fixed = QPushButton('メールを下書き')
     status = _make_status_label()
     output = _make_output()
     state.l_button += [btn_sheet, btn_open_sheet, btn_dropin, btn_calendar, btn_fixed]
@@ -1422,20 +1495,30 @@ def build_notify_panel(state):
     btn_fixed.clicked.connect(on_fixed)
 
     def step(number, title, description, *widgets):
-        box = QGroupBox('{}. {}'.format(number, title))
-        layout = QVBoxLayout(box)
-        layout.addWidget(_hint(description))
+        card = QFrame()
+        card.setProperty('kind', 'card')
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(18, 16, 18, 18)
+        layout.setSpacing(14)
+        label_number = _label(str(number), 'number')
+        label_number.setAlignment(Qt.AlignCenter)
+        layout.addLayout(_action_row(label_number, _label(title, 'title'), _help(description)))
         layout.addLayout(_action_row(*widgets))
-        return box
+        return card
 
-    return _panel(
-        step(1, '調整結果シート', '割当を Google Sheet にまとめます。最適化や交代の適用のあとは自動で更新されます。', btn_sheet, btn_open_sheet),
-        step(2, '確認依頼（暫定版）', 'シートへのリンクを付けた確認依頼メールを下書きします（送信はしません）。送ったあとは、'
-             '先生方は個人ページから翌月分の変更申請もできるようになります（「交代」タブで確認）。', QLabel('修正の締切'), w_deadline_dropin, btn_dropin),
-        step(3, 'カレンダー', '共有カレンダーとの差分を表示し、確認してから公開します。公開済みの月は、交代や最適化の'
-             'やり直しのあとに変更内容の確認が自動で出ます。', btn_calendar),
-        step(4, '確定通知', '確定した勤務表のお知らせメールを下書きします（送信はしません）。', btn_fixed),
-        _action_row(status), output)
+    grid_step = QGridLayout()
+    grid_step.setSpacing(14)
+    for i, card in enumerate([
+            step(1, '調整結果シート', '割当を Google Sheet にまとめます。最適化や交代の適用のあとは自動で更新されます。', btn_sheet, btn_open_sheet),
+            step(2, '確認依頼（暫定版）', 'シートへのリンクを付けた確認依頼メールを下書きします（送信はしません）。送ったあとは、'
+                 '先生方は個人ページから翌月分の変更申請もできるようになります（「交代」タブで確認）。',
+                 QLabel('修正の締切'), w_deadline_dropin, btn_dropin),
+            step(3, 'カレンダー', '共有カレンダーとの差分を表示し、確認してから公開します。公開済みの月は、交代や最適化の'
+                 'やり直しのあとに変更内容の確認が自動で出ます。', btn_calendar),
+            step(4, '確定通知', '確定した勤務表のお知らせメールを下書きします（送信はしません）。', btn_fixed)]):
+        grid_step.addWidget(card, i // 2, i % 2)
+        grid_step.setColumnStretch(i % 2, 1)
+    return _panel(grid_step, _action_row(status), output)
 
 
 ###############################################################################
@@ -1449,18 +1532,18 @@ def _swap_months():
 
 def build_replace_panel(state):
     l_month = _swap_months()
-    label_scope = _hint(
-        '対象：{}（今月）と {}（翌月）のうち、割当済みの月。上の「対象月」とは関係なく、両方の月の申請を確認します。'
+    help_scope = _help(
+        '{}（今月）と {}（翌月）のうち、割当済みの月の申請をまとめて確認します。上の対象月とは関係ありません。'
         '適用すると、その月の調整結果シートを更新し、カレンダーに公開済みの月は変更内容を確認してから公開します。'.format(
             _ym_label(*l_month[0]), _ym_label(*l_month[1])))
     btn_check = QPushButton('交代申請を確認')
-    btn_apply = QPushButton('選択した交代を適用して反映')
+    btn_apply = _button('選択した交代を適用して反映', 'primary')
     status = _make_status_label()
     state.l_button += [btn_check, btn_apply]
-    label_result = QLabel('')
+    label_result = _label('{}月と {}月の申請をまとめて扱います。'.format(l_month[0][1], l_month[1][1]), 'title')
     table = _make_table(['適用', '対象月', '日付', '業務', '交代前', '交代後', '申請者', 'コメント', '備考'])
     table.setSelectionMode(QAbstractItemView.NoSelection)
-    output = _make_output(120)
+    output = _make_output()
     checked = {'rows': []}   # [(year, month, index into that month's DataFrame)] per table row
     dict_df = {}             # (year, month) -> check_replacement result
 
@@ -1487,9 +1570,9 @@ def build_replace_panel(state):
             for j, value in enumerate(values):
                 item = QTableWidgetItem(str(value))
                 if not r['ok']:
-                    item.setForeground(QBrush(QColor('#c0392b')))
+                    item.setForeground(QBrush(QColor(theme.ERROR)))
                 elif r['note']:
-                    item.setForeground(QBrush(QColor('#b45309')))
+                    item.setForeground(QBrush(QColor(theme.WARN)))
                 table.setItem(i, j + 1, item)
         checked['rows'] = l_key
         table.resizeRowsToContents()
@@ -1570,7 +1653,7 @@ def build_replace_panel(state):
 
     btn_check.clicked.connect(on_check)
     btn_apply.clicked.connect(on_apply)
-    return _panel(label_scope, _action_row(btn_check, btn_apply, status), label_result, table, output)
+    return _panel(_action_row(btn_check, btn_apply, help_scope, status), label_result, table, output)
 
 
 ###############################################################################
@@ -1615,16 +1698,48 @@ def _start_google_signin(state, window):
     worker.start()
 
 
+class _WheelGuard(QObject):
+    """Scrolling a panel must not change the number, date or choice the pointer happens to pass."""
+
+    def eventFilter(self, widget, event):
+        if event.type() == QEvent.Wheel and not widget.hasFocus():
+            event.ignore()   # goes on to the scroll area
+            return True
+        return False
+
+
+def _scrollable(panel):
+    """The panel in a scroll area, so that a small screen can still reach all of it."""
+    area = QScrollArea()
+    area.setWidgetResizable(True)
+    area.setWidget(panel)
+    guard = _WheelGuard(area)
+    for widget in panel.findChildren(QAbstractSpinBox) + panel.findChildren(QComboBox):
+        widget.setFocusPolicy(Qt.StrongFocus)
+        widget.installEventFilter(guard)
+    return area
+
+
 def build_app(state):
     """Single window for the whole pipeline: target month + progress on top, one tab per stage
     below. `state` must be a fresh AppState()."""
+    app = QApplication.instance()
+    theme.apply_base_style(app)
     window = QMainWindow()
     window.setWindowTitle('dutyshift')
     state.window = window
 
-    central = QWidget()
-    layout = QVBoxLayout(central)
+    ground = theme.Ground()
+    layout = QVBoxLayout(ground)
+    layout.setContentsMargins(16, 0, 16, 10)
+    layout.setSpacing(0)
     layout.addWidget(build_common_params_panel(state))
+
+    def _apply_month_theme():
+        window.setStyleSheet(theme.stylesheet(state.month_plan))
+        ground.set_month(state.month_plan)
+    _apply_month_theme()
+    state.w_month.currentIndexChanged.connect(_apply_month_theme)
 
     l_tab = [
         ('roster',  '名簿',       build_roster_panel(state)),
@@ -1635,8 +1750,9 @@ def build_app(state):
         ('replace', '交代',       build_replace_panel(state)),
     ]
     tabs = QTabWidget()
+    tabs.setCursor(Qt.ArrowCursor)
     for key, title, panel in l_tab:
-        index = tabs.addTab(panel, title)
+        index = tabs.addTab(_scrollable(panel), title)
         state.dict_tab[key] = index
         if hasattr(panel, 'on_shown'):
             state.dict_tab_shown[index] = panel.on_shown
@@ -1647,19 +1763,25 @@ def build_app(state):
             state.dict_tab_shown[index]()
     tabs.currentChanged.connect(_on_tab_changed)
     # A month change re-loads whichever tab is open (others load when opened).
-    _reload_current = _coalesced(lambda: _on_tab_changed(tabs.currentIndex()))
+    _reload_current = _debounced(lambda: _on_tab_changed(tabs.currentIndex()))
     state.w_month.currentIndexChanged.connect(_reload_current)
     state.w_year.currentIndexChanged.connect(_reload_current)
-    layout.addWidget(tabs)
+    ground.sheet = QWidget()
+    layout_sheet = QVBoxLayout(ground.sheet)
+    layout_sheet.setContentsMargins(8, 8, 8, 10)
+    layout_sheet.addWidget(tabs)
+    layout.addWidget(ground.sheet, 1)
 
-    window.setCentralWidget(central)
-    window.resize(1180, 860)
+    window.setCentralWidget(ground)
+    window.statusBar().setSizeGripEnabled(False)
+    window.setMinimumSize(1120, 640)
+    screen = app.primaryScreen().availableGeometry()
+    window.resize(min(1220, screen.width()), min(900, screen.height() - 40))
 
     def _wait_workers():
         # Give running workers a moment to finish so Qt doesn't abort on a live QThread.
         for worker in list(state.l_worker):
             worker.wait(5000)
-    from PyQt5.QtWidgets import QApplication
-    QApplication.instance().aboutToQuit.connect(_wait_workers)
+    app.aboutToQuit.connect(_wait_workers)
     _start_google_signin(state, window)
     return window

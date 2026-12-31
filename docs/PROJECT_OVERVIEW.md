@@ -125,15 +125,21 @@ is in `~/Library/Logs/dutyshift.log`.
 `python main.py` calls `script/gui.py::AppState()` and `build_app(state)`. Every label is in
 Japanese. The window has:
 
-- **Top: target month and progress panel** (`build_common_params_panel`). Year/month dropdowns
-  (default: next month) plus 今月/翌月 shortcuts. Below them, one chip per stage, from
-  `script/progress.py::month_status`. Done stages carry a ✓, the one to do now is highlighted, and later ones are greyed. Each chip
-  has a detail line (e.g. `0/29 回答・受付中`, a timestamp, or 記録なし). Clicking a chip opens
-  its tab. Under the chips come the next action in words and any warnings: answers collected
+- **Top: target month and progress panel** (`build_common_params_panel`). The month in large type
+  (default: next month; click it to pick another, or use ‹ › and the 今月/翌月 shortcuts), with
+  that month's colour and picture. Beside it, the next action in words. Below, one button per stage, from
+  `script/progress.py::month_status`. Done stages carry a ✓, the one to do now is white, and later ones are faded. Each
+  has a detail line (e.g. `0/29 回答・受付中`, a timestamp, or 記録なし). Clicking one opens
+  its tab. Warnings appear in orange under the next action: answers collected
   while the survey is still open, a roster change not yet on the sheet or calendar, no sheet
-  yet. The panel refreshes on start-up, on a month change, after every action, and on 状況を更新.
+  yet. The panel refreshes on start-up, on a month change, after every action, and on ↻.
 - **Below: one tab per stage.** Each tab is a plain `_panel()` with action buttons, a
-  実行中/完了/失敗 status pill, and an output log that shows what the pipeline function prints.
+  実行中/完了/失敗 status pill, and an output log that shows what the pipeline function prints
+  (hidden while empty). What a tab does beyond its button labels is behind its "?".
+
+The look is the doctors' page's, in `script/theme.py`: a white sheet on the month's colour. Colours
+and pictures are read from `gas/style.html` and `gas/art.html`. The app is always light, whatever
+macOS's appearance.
 
 Every action that reaches outside the app asks for confirmation first (`_confirm`, with
 Japanese button labels): publishing the survey, closing or reopening it, publishing to the
@@ -195,7 +201,8 @@ both present is an error (trash the unused one). Both readers return the same sh
 
 **割当** (`build_assign_panel` → `script/assign.py::optimize_count_and_assign`).
 - 割当を読み込む loads `script/helper.py::load_assign_view`: a dates × duties grid with the
-  assigned doctor's name in each cell (📌 for a pin, a mark for skipped slots), a per-doctor
+  assigned doctor's name in each cell, coloured and marked by that doctor's own answer for the slot
+  (◎/○/×, as on their page; orange outline for a pin, red 未定 for skipped slots, dashed for empty ones), a per-doctor
   count table, and warnings from `deviation_summary.csv`/`closeduty.csv`, in Japanese.
 - **Pinning**: clicking a cell opens a menu of doctors grouped by their answer for that slot:
   ◎ 希望, ○ 可, and a submenu of × 不可・回答なし. Choosing one pins them; 固定を外す and
@@ -286,7 +293,8 @@ least-privilege scope list to `get_services`.
 
 | Module | Lines | Role |
 |---|---|---|
-| `script/gui.py` | 1665 | The PyQt5 GUI described above. It wires widgets to the functions below and holds no pipeline logic. |
+| `script/gui.py` | 1787 | The PyQt5 GUI described above. It wires widgets to the functions below and holds no pipeline logic. |
+| `script/theme.py` | 397 | The app's look: style sheet, palette, painted widgets, and the month's colours and pictures read from `gas/`. |
 | `script/progress.py` | 186 | `month_status` (the progress panel's data, read-only) and the per-month `progress.json` record (`mark_progress`, best-effort). |
 | `script/roster.py` | 80 | `prepare_roster`: create and check the month's roster tab. |
 | `script/form.py` | 319 | `prepare_form`: calendar and duty slots, then the web-app or Google-Form survey, then the announcement draft. |

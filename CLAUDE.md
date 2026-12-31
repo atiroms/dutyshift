@@ -84,7 +84,8 @@ top: the target month (defaults to next month, the one being prepared) and a **p
 to do next, and warnings (e.g. a roster change not yet on the sheet or calendar); clicking a
 stage opens its tab. It refreshes on start-up, on a month change and after every action. Below,
 one tab per stage, each a plain `_panel()` with its buttons, a 実行中/完了/失敗 status pill and its
-live output log. Every action that reaches outside the app (publishing the survey, closing it,
+live output log (hidden while empty). The look follows the doctors' page (`script/theme.py`); panels
+carry no how-to paragraphs, only a "?" with a tooltip (`_help`). Every action that reaches outside the app (publishing the survey, closing it,
 publishing to the calendar, applying swaps, re-optimizing after the provisional roster went out)
 asks for confirmation first (`_confirm`):
 1. **名簿** — `script/roster.py::prepare_roster`: creates the month's `config/member` tab from the
@@ -229,6 +230,7 @@ old `lp_root`). Nothing under the Drive `dutyshift` folder is version-controlled
 | `main.py` | Entry point; opens the `PyQt5` window (`script/gui.py::AppState` + `build_app(state)`). |
 | `tools/build_mac_app.py` | Builds `dutyshift.app` (icon, `Info.plist`, and the launcher compiled from `tools/mac_launcher.c`). |
 | `script/gui.py` | `PyQt5` GUI layer (Japanese): `AppState` (shared widgets + cross-panel state, loads `config.local.json` once), the target-month/progress panel, one `build_*_panel()` function per pipeline stage, `build_app()` combining them into the single window `main.py` shows, and the `_Worker`/`_run_async`/`_run_bg` background-thread machinery. Wires widgets to the functions below; contains no pipeline logic itself. |
+| `script/theme.py` | How the GUI looks: style sheet, light palette, painted widgets (background sheet, stage buttons, 割当 slots). The month's colours and picture are read from `gas/style.html` and `gas/art.html`, so keep those files' `[data-month]` lines and `<symbol id="art-N">` blocks in that form. |
 | `script/progress.py` | Where a month stands (`month_status`, for the progress panel) and the per-month `progress.json` record (`mark_progress`). |
 | `script/roster.py` | The 名簿 step: create the month's roster tab and check it before the survey. |
 | `script/drive_io.py` | Google Drive-backed data I/O layer: OAuth credential caching/reuse (`get_credentials`/`get_services`), Drive folder resolution/creation, `read_csv`/`write_csv`/`read_gsheet`/`read_json`/`write_json`/`get_file_web_link`/`list_month_folders`, and `prep_drive_paths` (replaces the old local-path resolver `prep_dirs`). No pipeline logic. |
