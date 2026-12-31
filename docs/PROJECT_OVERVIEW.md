@@ -154,7 +154,8 @@ It builds the month's calendar and duty slots (`date_duty.csv` and co.), publish
 and drafts the announcement:
 - **Web app**: `script/webform.py::publish_webform` writes `webform.json`, registers the month
   in `webform_index.json` (issuing tokens to doctors who have none), and writes
-  `webform_links.csv`. It then drafts one personal email per doctor carrying their own URL
+  `webform_links.csv`. ECT当番's candidates (`ect_subleader` in the roster) are also asked about
+  ECT, separately from 午前日直. It then drafts one personal email per doctor carrying their own URL
   (`draft_personal_emails`, template `announce`, which may use `{name}`).
 - **Google Form**: copies an empty settings-only template form (`id_template_form` in
   `config.json`) and builds every question from scratch with `forms.batchUpdate`. The copy is
@@ -207,7 +208,8 @@ both present is an error (trash the unused one). Both readers return the same sh
 - **最適化を実行**:
   1. If the provisional roster already went out, or swaps were applied, it asks first.
      Re-optimizing rebuilds the whole roster, so slots to keep should be pinned beforehand.
-  2. It writes pins, runs both MILP stages, and records `solver_params.json`.
+  2. It writes pins, runs both MILP stages, and records `solver_params.json`. The log lists each
+     ECT day's leader, with a [注意] line where the leader can't be told.
   3. It refreshes the assignment sheet.
   4. It previews the calendar diff. If the month is already on the calendar and something
      changed, it offers to publish (`_publish_calendar`).
@@ -333,12 +335,13 @@ survey_base_url` uses `config.json`'s `url_page`, falling back to `url_webapp`. 
   old links.
 - `getPayload(token, ym)` returns one doctor's month. `loadContext_` checks the token's shape
   (`[A-Za-z0-9_-]{16,64}`), finds the doctor in `webform_index.json`, picks the month, and reads
-  `webform.json`. `buildPayload_` slices out only that doctor's section, starting answer and
-  previous submission. A doctor is never sent other doctors' tokens, answers or
+  `webform.json`. `buildPayload_` slices out only that doctor's section, duties, starting answer
+  and previous submission. The duties are the member's own `duties`, or the section's for months
+  published before ECT was asked. A doctor is never sent other doctors' tokens, answers or
   duties; colleagues' names appear only as choices for swapping their own slots (below).
 - `submitResponse(ym, token, answer)` takes the script lock and accepts only the open month. It
   re-validates everything (`validateAnswer_`; the page is not trusted):
-  - every slot of the doctor's section must have 0/1/2;
+  - every slot of the doctor's duties must have 0/1/2;
   - 指定医 and 月2回 must be answered when that section asks them;
   - the free-text request is capped at 2000 characters.
 
@@ -363,7 +366,8 @@ doesn't know which way it was loaded.
 - Once the roster is out, the 変更申請 section (below).
 - The deadline and status (提出済み or 未提出).
 - For some sections, 指定医 / 月2回 questions.
-- A calendar of their section's slots. Each slot starts at ○ (可) or × (不可, ruled out by
+- A calendar of their section's slots, plus ECT slots (first in the day) for ECT当番's candidates.
+  Each slot starts at ○ (可) or × (不可, ruled out by
   their registered weekly schedule), or at their previous answer.
 - A comments box, and a bottom bar with the ○→×→◎ legend and 提出する.
 
@@ -710,7 +714,12 @@ These are observations from reading the code, offered as a starting point for di
 - **Manual Apps Script deployment.** `gas/` and the deployed script can drift: nothing checks
   that the deployed version matches the repo. `web/index.html` must likewise be rebuilt and
   merged after HTML changes. Clasp plus a version check (e.g. a version string in the payload,
-  compared by the page) would catch drift.
+  compared by the page) would catch drift. Order matters too: publishing a month before deploying
+  a `Code.gs` that knows a new `webform.json` field goes unnoticed. With ECT, the slots would not
+  show and every candidate would count as 不可.
+- **The ECT leader sheet is free text.** Others keep it by hand, so a new way of writing a change
+  can be misread or not read. A day that can't be read is only a warning in the 割当 log; check the
+  listed leaders there. A new `FY<year>` tab is needed every April.
 - **Assignment sheet tabs accumulate.** Every optimizer run and every swap application refreshes
   the sheet, and each refresh adds a `ver.<yyyymmdd>` tab. A busy month can collect many tabs.
   Consider updating the day's tab in place unless it was hand-edited, or pruning old ones.
@@ -747,4 +756,7 @@ Resolved earlier and kept here only as history (details are in git):
   `swap_candidates`;
 - no lockfile, replaced by `requirements.txt`;
 - the Google-Form-only survey, replaced by the web app as default;
-- the multi-account `/u/1/` failure, fixed by the static page.
+- the multi-account `/u/1/` failure, fixed by the static page;
+- ECT当番 wishes taken from the 午前日直 answer, replaced by ECT slots of their own;
+- the overlap rule lifted for everybody by pins of two different doctors, fixed;
+- swaps applied with no check for overlapping duties, now warned about.

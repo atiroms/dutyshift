@@ -90,7 +90,8 @@ asks for confirmation first (`_confirm`):
 2. **調査 (Ask)** — `script/form.py::prepare_form`, builds the availability survey in one of two
    modes picked by a radio toggle on the tab (`mode='webapp'`, the default, or
    `mode='form'`). **Web app**: writes `dutyshift/result/<year>/<month>/webform.json` (dates,
-   duties, which section each doctor answers, and each doctor's starting answer — slots their
+   duties, which section and duties each doctor answers — `ect_subleader` doctors get ECT slots on
+   top of their section's — and each doctor's starting answer — slots their
    admin-kept weekly schedule, the `weekly` tab of `config/member`, rules out start as 不可,
    everything else 可; doctors only correct that calendar and mark 希望) and registers the
    month in `dutyshift/config/webform_index.json` (every doctor's permanent access token — one
@@ -134,12 +135,17 @@ asks for confirmation first (`_confirm`):
    `collect_availability` (**closes the survey first** — the web app's month gets `closed_at` in
    `webform_index.json` via `script/webform.py::set_webform_closed`, the Google Form stops
    accepting responses — then reads the answers into `availability.csv` & co., so what's
-   collected is final); `set_survey_open` (reopen, e.g. for a late answer, then collect again).
+   collected is final; an ECT candidate whose page had no ECT slots counts as 不可 and is named in
+   the log); `set_survey_open` (reopen, e.g. for a late answer, then collect again).
 4. **割当 (Assign)** — the month's roster as a grid (`script/helper.py::load_assign_view`: dates ×
    duties, doctors' names, per-doctor counts, warnings from `deviation_summary.csv`/
    `closeduty.csv`). Clicking a cell pins a doctor there (menu grouped by their answer ◎/○/×);
-   pins are written to `assign_manual.csv` (`write_manual_assign`) when the optimizer runs.
-   `script/assign.py::optimize_count_and_assign` runs the two-stage MILP. Its
+   pins are written to `assign_manual.csv` (`write_manual_assign`) when the optimizer runs. Two
+   pinned slots that overlap (`ll_avoid_adjacent`) lift that rule only if both are the same
+   doctor's, and only for them; the closeness rule (`dict_closeduty`) is lifted for everybody in a
+   stretch with 2+ pins, which months like January, with New Year filled by hand, need to be solvable.
+   `script/assign.py::optimize_count_and_assign` runs the two-stage MILP. Each run reads and logs
+   who leads ECT each day (`script/ect_leader.py`), to keep the leader's team out of ECT当番. Its
    hyperparameters (score-deviation weights, close-duty thresholds, `type_limit`, etc.) are
    editable widgets in a collapsed 詳細設定 section (`_CollapsibleBox`), labeled in Japanese.
    Both stages solve through `script/helper.py::make_solver` (CBC, log suppressed, search-time

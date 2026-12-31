@@ -63,7 +63,9 @@ If `dutyshift` is not a top-level folder in My Drive, set the Script Property
 After changing the HTML files, re-run `python gas/build_page.py` and publish `web/` again (step 7
 above). After changing any file, paste it into the editor again, then go to **Deploy** →
 **Manage deployments** → ✏️ → Version: **New version** → **Deploy**. Editing the existing
-deployment keeps the same `/exec` URL. A **New deployment** would create a different URL, and
+deployment keeps the same `/exec` URL. Deploy before publishing the next month with Ask: an older
+`Code.gs` ignores what it doesn't know in `webform.json` (e.g. each doctor's `duties`, which carry
+the ECT slots), without any error. A **New deployment** would create a different URL, and
 every link already mailed out would break.
 
 To check that the deployed `Code.gs` knows an action, POST it with a made-up token: a known action
@@ -90,6 +92,9 @@ from the editor as above.
    the month). Weekday holidays ignore it. Ask warns about doctors with no row (they start
    all-可) and stops on a cell it can't read. A doctor's starting values are fixed when Ask
    runs, so a change made afterwards needs Ask re-run.
+   Doctors whose roster row has `ect_subleader` also get ECT slots; the `月AM`, `水AM`, `木AM` cells
+   set their starting values, as for 午前日直. Someone made a candidate after Ask has no ECT slots
+   until Ask is re-run, and Collect counts them as 不可 for ECT.
 2. Doctors answer. Each submission overwrites `webform_response/<id_member>.json`. Every
    version is also kept in `webform_response/history/`. Doctors can reopen their link to
    check or change their answer.
