@@ -3,7 +3,8 @@
 Each doctor gets one personal URL to a Google Apps Script web app (source in gas/, deployed once
 by hand -- see gas/README.md), and keeps using that same URL every month: the page has a month
 switcher. Nothing here talks to Apps Script directly; the two sides only share Drive files (all
-owner-only -- the web app runs as the owner and only ever hands a doctor their own data):
+owner-only -- the web app runs as the owner and only ever hands a doctor their own data).
+The same page also takes swap requests once the roster is out: see script/swap.py.
 
 - dutyshift/config/webform_index.json -- written here by "Ask" (update_webform_index):
   every doctor's permanent access token, and every month published so far with the id_member's

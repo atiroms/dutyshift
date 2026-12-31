@@ -50,7 +50,7 @@ deliberately; don't let installs drift.
   - Drive: the data store (see [Data storage](#data-storage)).
   - Sheets: reads the roster `config/member` and its `weekly` tab, copies a month tab forward,
     and writes the assignment sheet. Covered by the Drive scope; no scope of its own.
-  - Forms: builds the Google-Form survey (form mode) and reads its responses and the standing
+  - Forms: builds the Google-Form survey (form mode) and reads its responses, plus the old standing
     swap-request form.
   - Calendar: publishes the roster and diffs it against existing events.
   - Gmail: drafts only, via `gmail.compose`. The "never send" guarantee comes from this
@@ -237,9 +237,10 @@ covers this month and next month (`_swap_months`), whichever has a roster.
    long as `config.json` has `url_replace_form`.
 2. It runs `check_replacement` for each month. For each (date, duty), the latest request wins,
    and requests already reflected in the roster drop out.
-3. The table shows every pending request with its month, slot, current → new doctor and a note,
-   one checkbox each. Rows that can't be applied are shown but can't be selected: no such slot
-   that day, a name not on the roster, or a slot that changed hands after the request. A blank new name means "leave the slot empty".
+3. The table shows every pending request with its month, slot, current → new doctor,
+   who asked, their comment and a note, one checkbox each. Rows that can't be applied are shown but
+   can't be selected: no such slot that day, a name not on the roster, or a slot that changed
+   hands after the request. 担当なし (a blank name on the Google Form) means "leave the slot empty".
    A swap that makes an on-call doctor necessary (no 指定医 left) or unnecessary is a warning, not
    a block (`script/swap.py::pairing_warnings`). It is judged again for the ticked rows only, and
    listed in the confirmation dialog.
@@ -271,15 +272,15 @@ least-privilege scope list to `get_services`.
 
 | Module | Lines | Role |
 |---|---|---|
-| `script/gui.py` | 1648 | The PyQt5 GUI described above. It wires widgets to the functions below and holds no pipeline logic. |
+| `script/gui.py` | 1665 | The PyQt5 GUI described above. It wires widgets to the functions below and holds no pipeline logic. |
 | `script/progress.py` | 186 | `month_status` (the progress panel's data, read-only) and the per-month `progress.json` record (`mark_progress`, best-effort). |
 | `script/roster.py` | 80 | `prepare_roster`: create and check the month's roster tab. |
-| `script/form.py` | 316 | `prepare_form`: calendar and duty slots, then the web-app or Google-Form survey, then the announcement draft. `read_form_response` (shared Form-response reader). |
-| `script/webform.py` | 393 | The web app's Python side: `read_weekly_schedule`, `build_webform_spec`, `update_webform_index`, `set_webform_closed`, `publish_webform`, `survey_base_url`/`member_url`, `draft_personal_emails`, `read_webform_responses`, `read_webform_tokens`. |
+| `script/form.py` | 316 | `prepare_form`: calendar and duty slots, then the web-app or Google-Form survey, then the announcement draft. |
+| `script/webform.py` | 394 | The web app's Python side: `read_weekly_schedule`, `build_webform_spec`, `update_webform_index`, `set_webform_closed`, `publish_webform`, `survey_base_url`/`member_url`, `draft_personal_emails`, `read_webform_responses`, `read_webform_tokens`. |
 | `script/collect.py` | 374 | `survey_status`, `draft_reminder`, `collect_availability`, `set_survey_open`, and the Google-Form response parser `_parse_form_responses`. |
-| `script/assign.py` | 606 | The Stage-2 assignment MILP (`build_assign_model`/`optimize_assign`) and `optimize_count_and_assign` (both stages, infeasibility recovery, result export). |
-| `script/helper.py` | 1288 | Shared building blocks: <ul><li>`script/parameter.py` derivers: `duty_order`, `duty_jpn_labels`, `duty_time_table`, `class_duty_names`, `score_class_table`/`derive_score_class_constants`</li><li>`prep_calendar`</li><li>roster: `read_member`, `prep_member2`, `split_lim`, `member_sheet_name`, `ensure_member_sheet`</li><li>`load_drive_config`, `load_email_template`</li><li>`make_solver`, `warn_if_not_proven_optimal`</li><li>Stage 1 `optimize_count`</li><li>result extraction and scoring: `extract_assignment`, `extract_closeduty`, `convert_assignment`, `past_score`, `prep_assign_previous`</li><li>the 割当 grid: `load_assign_view`, `write_manual_assign`</li></ul> |
-| `script/notify.py` | 537 | `create_assignment_sheet`, `draft_dropin_notification`, `preview_calendar`, `update_calendar`, `draft_fixed_notification`, plus calendar helpers (`add_duty`, `delete_duty`, `list_duty`, `compare_event`). |
+| `script/assign.py` | 608 | The Stage-2 assignment MILP (`build_assign_model`/`optimize_assign`) and `optimize_count_and_assign` (both stages, infeasibility recovery, result export). |
+| `script/helper.py` | 1289 | Shared building blocks: <ul><li>`script/parameter.py` derivers: `duty_order`, `duty_jpn_labels`, `duty_time_table`, `class_duty_names`, `score_class_table`/`derive_score_class_constants`</li><li>`prep_calendar`</li><li>roster: `read_member`, `prep_member2`, `split_lim`, `member_sheet_name`, `ensure_member_sheet`</li><li>`load_drive_config`, `load_email_template`, `read_form_response` (shared Form-response reader)</li><li>`make_solver`, `warn_if_not_proven_optimal`</li><li>Stage 1 `optimize_count`</li><li>result extraction and scoring: `extract_assignment`, `extract_closeduty`, `convert_assignment`, `past_score`, `prep_assign_previous`</li><li>the 割当 grid: `load_assign_view`, `write_manual_assign`</li></ul> |
+| `script/notify.py` | 525 | `create_assignment_sheet`, `draft_dropin_notification`, `preview_calendar`, `update_calendar`, `draft_fixed_notification`, plus calendar helpers (`add_duty`, `delete_duty`, `list_duty`, `compare_event`). |
 | `script/replace.py` | 179 | `read_replacement_requests`, `check_replacement`, `check_pairing`, `replace_assignment`. |
 | `script/swap.py` | 284 | Swap requests from the personal pages: `publish_swap`/`build_swap_spec` (`swap.json`), `read_swap_requests`, `swap_urls`; the shared rules `pairing_warnings` (on-call) and `swap_candidates` (代理候補, also used by the calendar). |
 | `script/drive_io.py` | 756 | The Drive data layer. <ul><li>OAuth: `get_credentials`, `get_services`, scope lists</li><li>folder resolution and caching: `DriveFolderCache`, `check_gdrive_path`, …</li><li>`read_csv`/`write_csv`, `read_member_matrix_csv`, `read_json`/`write_json`</li><li>Sheets: `read_gsheet`, `list_gsheet_tabs`, `copy_gsheet_tab`, `ensure_gsheet_tab`, `next_gsheet_tab_name`</li><li>`get_file_web_link`, `list_month_folders`</li><li>`month_folder_path`, `prep_drive_paths`</li></ul> No pipeline logic. |
@@ -295,11 +296,11 @@ doctor's browser ──GET──▶ GitHub Pages: web/index.html (static, no dat
         │
         └─POST (fetch, no cookies)─▶ Apps Script /exec: doPost ──▶ Drive (dutyshift/…)
                                                                      ▲
-operator's PyQt5 app (script/webform.py, script/collect.py) ─────────┘
+operator's PyQt5 app (script/webform.py, collect.py, swap.py) ───────┘
 ```
 
 Apps Script and Python never call each other. They only share Drive files: `webform_index.json`,
-`webform.json` and `webform_response/` (see [Data storage](#data-storage)).
+`webform.json`, `webform_response/`, `swap.json` and `swap_request/` (see [Data storage](#data-storage)).
 
 **Why the static page.** The web app can serve the page itself (`doGet`, `<url_webapp>?t=…`).
 But when a doctor's browser is signed in to several Google accounts, Google rewrites that
@@ -317,8 +318,9 @@ survey_base_url` uses `config.json`'s `url_page`, falling back to `url_webapp`. 
 
 ### `gas/Code.gs`
 
-- `doPost(e)` is the JSON API. The body is `{action: 'payload', t, ym?}` or
-  `{action: 'submit', t, ym, answer}`. The reply is always HTTP 200 with
+- `doPost(e)` is the JSON API. The body is `{action: 'payload', t, ym?}`,
+  `{action: 'submit', t, ym, answer}`, `{action: 'swap', t, ym, request}` or
+  `{action: 'swap_cancel', t, ym, slot}`. The reply is always HTTP 200 with
   `{ok: true, result}` or `{ok: false, error}`, where `error` is a message meant for the
   doctor.
 - `doGet(e)` serves the page with the payload embedded (an HtmlService template). It's kept for
@@ -350,7 +352,9 @@ In the static build, `google.script.run` is a small shim over `fetch`, so `app.h
 doesn't know which way it was loaded.
 
 **What a doctor sees:**
-- A month switcher (受付中 marks the open month) and a title with their name.
+- A month switcher (受付中 marks the month open for answers, 変更申請可 one open for swap requests)
+  and a title with their name.
+- Once the roster is out, the 変更申請 section (below).
 - The deadline and status (提出済み or 未提出).
 - For some sections, 指定医 / 月2回 questions.
 - A calendar of their section's slots. Each slot starts at ○ (可) or × (不可, ruled out by
@@ -366,7 +370,7 @@ doesn't know which way it was loaded.
 - What is sent includes `overridden`, the slots that differ from the starting values.
 
 **Read-only months** (earlier months, or the newest one after it's closed) show the answer
-without the editing controls.
+without the editing controls. 変更申請 still works there.
 
 ### Swap requests (変更申請)
 
@@ -383,8 +387,10 @@ of that month, independently of whether the survey itself is closed.
   holds the slot, then write `swap_request/<id_member>.json` and a history copy. One request per slot;
   a new one replaces it. Nothing changes in the roster until the operator applies it.
 - `swap.json` holds each slot's doctor, options and `since` (when a swap of it was last applied).
-  Requests older than `since` are done with. It is rewritten after an applied swap or a
-  re-optimization.
+  Requests older than `since` are done with. It is rewritten after an applied swap, a
+  re-optimization, and on every 交代申請を確認.
+- Re-running 調査 for the month clears `swap`, closing the section until one of the steps above
+  opens it again.
 
 ### Build, preview, deploy
 
@@ -406,6 +412,9 @@ repo). Without a valid token it returns only an error. To revoke a leaked link, 
 doctor's entry from `webform_index.json`'s `members` and re-run 調査: they get a new token.
 The schedule data is confidential (not to be shared outside the department), which is why
 nothing but tokens and the operator's Drive ever holds it.
+What a valid token shows about colleagues is limited to choices for the doctor's own slots: the
+active doctors' names, who is a 代理候補 (as on the shared calendar), and whether choosing them
+changes the need for on-call (which implies who is 指定医).
 
 ## Data model
 
@@ -657,8 +666,8 @@ Once a month, for next month:
 3. While answers come in, watch the 回答状況 tab and send reminders.
 4. After the deadline, use 締め切って取り込む in the 回答状況 tab.
 5. In the 割当 tab, pin slots, tune and run the optimizer until the roster is right.
-6. In the 通知・公開 tab: update the sheet, send the provisional-roster email, publish to the
-   calendar, send the final email.
+6. In the 通知・公開 tab: update the sheet, send the provisional-roster emails (one per doctor; this
+   also opens swap requests on their pages), publish to the calendar, send the final emails.
 7. Until the end of that month, apply swaps in the 交代 tab. It checks this month and next month
    together.
 
@@ -674,7 +683,7 @@ These are observations from reading the code, offered as a starting point for di
   not yet through a full real month:
   - closing, reopening and collecting the web-app survey;
   - re-optimizing with pins;
-  - applying swaps to two months;
+  - applying swaps requested on the personal pages, and applying swaps to two months;
   - calendar publishing from the dialog.
 
   Watch the first real run of each.
@@ -686,9 +695,13 @@ These are observations from reading the code, offered as a starting point for di
   the sheet, and each refresh adds a `ver.<yyyymmdd>` tab. A busy month can collect many tabs.
   Consider updating the day's tab in place unless it was hand-edited, or pruning old ones.
 - **Fragile Google-Form parsing (form mode and swap form).** `_parse_form_responses` and
-  `read_replacement_requests` match exact Japanese question text. A wording change breaks
-  parsing, with little structured error handling. The web app avoids this for availability: it
+  `script/replace.py::_read_form_requests` match exact Japanese question text. A wording change breaks
+  parsing, with little structured error handling. The web app avoids this for both: it
   uses keyed JSON.
+- **The old swap form is still live.** Calendar events published before swaps moved to the page (up
+  to January 2027's) link to it, so it is read alongside the page. Once those months are over, delete
+  `url_replace_form` from `config.json` (unless Google-Form surveys are still used) and close the
+  form.
 - **Months before `progress.json`.** Steps with no file of their own show as 記録なし for months
   processed before the record existed. The re-optimize guard treats such months as "provisional
   roster already sent" to be safe.
@@ -708,7 +721,11 @@ Resolved earlier and kept here only as history (details are in git):
 - monthly parameters edited in code, replaced by GUI inputs;
 - ad hoc solver presets, replaced by presets, a per-month record and auto-defaults;
 - a stale duplicate optimizer function, deleted;
-- incomplete swap logic, replaced by the designation-pairing check;
+- incomplete swap logic, replaced by the designation-pairing check (now on-call warnings in
+  `script/swap.py`);
+- swap requests by Google Form, replaced by 変更申請 on the personal page;
+- calendar 代理候補 that always left out the roster's first doctor, fixed by sharing
+  `swap_candidates`;
 - no lockfile, replaced by `requirements.txt`;
 - the Google-Form-only survey, replaced by the web app as default;
 - the multi-account `/u/1/` failure, fixed by the static page.
