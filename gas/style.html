@@ -238,6 +238,25 @@
   .readonly .mark:active { transform: none; }
   .readonly .hint-edit { display: none; }
 
+  /* ------------------------------------------------------------ swap requests (変更申請) */
+  .swap-row { border-top: 1px solid var(--line); padding: 12px 4px; }
+  .swap-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; }
+  .swap-slot { font-weight: 600; }
+  .swap-state { font-size: 13px; color: #9a5b00; }
+  .swap-form { margin-top: 10px; display: grid; gap: 10px; }
+  .swap-form label { display: grid; gap: 4px; font-size: 13px; font-weight: 600; }
+  .swap-form select, .swap-form input {
+    width: 100%; min-width: 0; padding: 9px 10px; border: 1px solid var(--line); border-radius: 10px;
+    background: #fff; color: var(--text); font-size: 16px; font-family: inherit; font-weight: 400;
+  }
+  .swap-warn {
+    margin: 0; padding: 10px 12px; border-radius: 10px; font-size: 13px;
+    background: #fff7e6; border: 1px solid #fcd9a0; color: #7a4800;
+  }
+  .swap-row > .swap-warn { margin-top: 8px; }
+  .swap-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
+  .swap-note { margin: 8px 4px 0; font-size: 13px; color: var(--muted); }
+
   /* ------------------------------------------------------------ toast / modal */
   .toast {
     position: fixed; left: 50%; bottom: calc(var(--dock-h) + 16px + env(safe-area-inset-bottom));

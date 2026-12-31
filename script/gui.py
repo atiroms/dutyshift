@@ -61,7 +61,7 @@ from script.drive_io import (
     read_json, write_json, month_folder_path, list_month_folders, SCOPE_DRIVE_FORMS, SCOPE_ALL,
     n_retry_api,
 )
-from script.progress import month_status
+from script.progress import month_status, read_progress
 from script.roster import prepare_roster
 from script.form import prepare_form
 from script.collect import collect_availability, survey_status, draft_reminder, set_survey_open
@@ -70,7 +70,8 @@ from script.assign import optimize_count_and_assign
 from script.notify import (
     update_calendar, preview_calendar, create_assignment_sheet, draft_dropin_notification, draft_fixed_notification,
 )
-from script.replace import read_replacement_requests, check_replacement, replace_assignment
+from script.replace import read_replacement_requests, check_replacement, check_pairing, replace_assignment
+from script.swap import publish_swap
 
 
 ###############################################################################
@@ -1430,7 +1431,7 @@ def build_notify_panel(state):
     return _panel(
         step(1, '調整結果シート', '割当を Google Sheet にまとめます。最適化や交代の適用のあとは自動で更新されます。', btn_sheet, btn_open_sheet),
         step(2, '確認依頼（暫定版）', 'シートへのリンクを付けた確認依頼メールを下書きします（送信はしません）。送ったあとは、'
-             '翌月分の交代申請も「交代」タブで受け付けます。', QLabel('修正の締切'), w_deadline_dropin, btn_dropin),
+             '先生方は個人ページから翌月分の変更申請もできるようになります（「交代」タブで確認）。', QLabel('修正の締切'), w_deadline_dropin, btn_dropin),
         step(3, 'カレンダー', '共有カレンダーとの差分を表示し、確認してから公開します。公開済みの月は、交代や最適化の'
              'やり直しのあとに変更内容の確認が自動で出ます。', btn_calendar),
         step(4, '確定通知', '確定した勤務表のお知らせメールを下書きします（送信はしません）。', btn_fixed),
@@ -1457,7 +1458,7 @@ def build_replace_panel(state):
     status = _make_status_label()
     state.l_button += [btn_check, btn_apply]
     label_result = QLabel('')
-    table = _make_table(['適用', '対象月', '日付', '業務', '交代前', '交代後', '備考'])
+    table = _make_table(['適用', '対象月', '日付', '業務', '交代前', '交代後', '申請者', 'コメント', '備考'])
     table.setSelectionMode(QAbstractItemView.NoSelection)
     output = _make_output(120)
     checked = {'rows': []}   # [(year, month, index into that month's DataFrame)] per table row
@@ -1481,7 +1482,8 @@ def build_replace_panel(state):
             table.setItem(i, 0, item_check)
             before = r['name_jpn_src'] if isinstance(r['name_jpn_src'], str) else '（なし）'
             after = r['name_jpn'] if isinstance(r['name_jpn'], str) else ('（なし）' if not r['name_jpn_full'] else r['name_jpn_full'])
-            values = [_ym_label(year, month), _date_label(year, month, int(r['date'])), r['duty_label'], before, after, r['note']]
+            values = [_ym_label(year, month), _date_label(year, month, int(r['date'])), r['duty_label'], before, after,
+                      r['requester'] or 'Google Form', r['comment'], r['note']]
             for j, value in enumerate(values):
                 item = QTableWidgetItem(str(value))
                 if not r['ok']:
@@ -1496,7 +1498,14 @@ def build_replace_panel(state):
 
     def on_check():
         def run():
-            d_request = read_replacement_requests(state.config)
+            services = get_services(state.config, SCOPE_DRIVE_FORMS)
+            for year, month in l_month:
+                # Months whose roster already went out: make sure doctors can request swaps on
+                # their page, and that it shows the current roster.
+                dp = prep_drive_paths(state.config, services, year, month, prefix_dir='', make_data_dir=False)
+                events = read_progress(services.drive, dp.id_month)
+                publish_swap(services, dp, year, month, open_page='dropin' in events or 'calendar' in events)
+            d_request = read_replacement_requests(state.config, l_month)
             result = {}
             for year, month in l_month:
                 try:
@@ -1524,12 +1533,20 @@ def build_replace_panel(state):
         if not dict_pick:
             _inform(state, '交代', '適用する交代がありません。先に「交代申請を確認」を押し、適用するものにチェックを入れてください。')
             return
+        dict_subset = {(y, m): dict_df[(y, m)].loc[l] for (y, m), l in dict_pick.items()}
+
+        # The table's on-call notes assume every row is applied: judge again for the ones picked.
+        def warn():
+            return [w for (y, m), d_subset in dict_subset.items() for w in check_pairing(state.config, y, m, d_subset)]
+        _run_async(state, output, warn, lambda l_warning: confirm_apply(dict_subset, l_warning), status)
+
+    def confirm_apply(dict_subset, l_warning):
         text = '次の交代を適用します。\n\n' + '\n'.join(
-            '・{}：{} 件'.format(_ym_label(y, m), len(l)) for (y, m), l in dict_pick.items()) + \
+            '・{}：{} 件'.format(_ym_label(y, m), len(d)) for (y, m), d in dict_subset.items()) + \
+            ('\n\n【オンコールの確認が必要です】\n' + '\n'.join('・' + w for w in l_warning) if l_warning else '') + \
             '\n\n適用後、調整結果シートを更新します。カレンダーに公開済みの月は、変更内容を確認してから公開します。'
         if not _confirm(state, '交代の適用', text, '適用する'):
             return
-        dict_subset = {(y, m): dict_df[(y, m)].loc[l] for (y, m), l in dict_pick.items()}
 
         def run():
             l_preview = []

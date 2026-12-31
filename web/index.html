@@ -247,6 +247,25 @@
   .readonly .mark:active { transform: none; }
   .readonly .hint-edit { display: none; }
 
+  /* ------------------------------------------------------------ swap requests (変更申請) */
+  .swap-row { border-top: 1px solid var(--line); padding: 12px 4px; }
+  .swap-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; }
+  .swap-slot { font-weight: 600; }
+  .swap-state { font-size: 13px; color: #9a5b00; }
+  .swap-form { margin-top: 10px; display: grid; gap: 10px; }
+  .swap-form label { display: grid; gap: 4px; font-size: 13px; font-weight: 600; }
+  .swap-form select, .swap-form input {
+    width: 100%; min-width: 0; padding: 9px 10px; border: 1px solid var(--line); border-radius: 10px;
+    background: #fff; color: var(--text); font-size: 16px; font-family: inherit; font-weight: 400;
+  }
+  .swap-warn {
+    margin: 0; padding: 10px 12px; border-radius: 10px; font-size: 13px;
+    background: #fff7e6; border: 1px solid #fcd9a0; color: #7a4800;
+  }
+  .swap-row > .swap-warn { margin-top: 8px; }
+  .swap-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
+  .swap-note { margin: 8px 4px 0; font-size: 13px; color: var(--muted); }
+
   /* ------------------------------------------------------------ toast / modal */
   .toast {
     position: fixed; left: 50%; bottom: calc(var(--dock-h) + 16px + env(safe-area-inset-bottom));
@@ -286,9 +305,15 @@
         <span class="pill" id="h-status"></span>
       </div>
       <p class="desc" id="h-desc"></p>
-      <p class="notice" id="h-closed" hidden>この月の受付は終了しました。ご回答内容の確認のみできます。</p>
+      <p class="notice" id="h-closed" hidden>この月の希望調査の受付は終了しました。ご回答は確認のみできます。</p>
       <p class="notice" id="h-noanswer" hidden>この月のご回答はありません。</p>
     </header>
+
+    <section class="card" id="swap" hidden>
+      <div class="card-head"><h2>変更申請</h2></div>
+      <p class="hint">ご都合が合わなくなったときは、先生方同士で交代を調整のうえ、ご自身の担当枠から申請してください。当直係が確認して反映します。お互いの枠を交換するときは、相手の先生もご自身のページから申請してください。</p>
+      <div id="swap-list"></div>
+    </section>
 
     <section class="card" id="sec-basic" hidden>
       <div class="card-head"><h2>基本情報</h2></div>
@@ -380,7 +405,9 @@
       withSuccessHandler: function (f) { ok = f; return r; },
       withFailureHandler: function (f) { ng = f; return r; },
       getPayload: function (token, ym) { call({ action: 'payload', t: token, ym: ym }); },
-      submitResponse: function (ym, token, answer) { call({ action: 'submit', ym: ym, t: token, answer: answer }); }
+      submitResponse: function (ym, token, answer) { call({ action: 'submit', ym: ym, t: token, answer: answer }); },
+      submitSwap: function (ym, token, request) { call({ action: 'swap', ym: ym, t: token, request: request }); },
+      cancelSwap: function (ym, token, slot) { call({ action: 'swap_cancel', ym: ym, t: token, slot: slot }); }
     };
     return r;
   }
@@ -403,7 +430,8 @@
   var initial = {};    // "<date>_<duty>" -> 0/1: the starting value from the registered weekly schedule
   var dayByDate = {};
   var NEXT = { 1: 0, 0: 2, 2: 1 };  // each tap: ○ -> × -> ◎ -> ○ ...
-  var sending = false;
+  var sending = false;      // any submission under way
+  var swapSending = false;  // ... and it's a swap request
 
   function isCode(v) { return v === 0 || v === 1 || v === 2; }
   function $(id) { return document.getElementById(id); }
@@ -448,6 +476,8 @@
 
     renderMonths();
     renderHeader();
+    swapEditing = null;
+    renderSwap();
     renderBasic();
     renderLegend();
     renderCalendar();
@@ -468,6 +498,7 @@
       btn.type = 'button';
       btn.setAttribute('aria-current', String(m.ym === P.ym));
       if (m.editable) btn.appendChild(el('span', 'open', '受付中'));
+      else if (m.swap) btn.appendChild(el('span', 'open', '変更申請可'));
       btn.onclick = function () { switchMonth(m.ym); };
       nav.appendChild(btn);
     });
@@ -475,7 +506,7 @@
 
   function switchMonth(ym) {
     if (ym === P.ym || sending) return;
-    if (state.dirty && !window.confirm('未提出の変更があります。破棄して月を切り替えますか？')) return;
+    if ((state.dirty || swapEditing) && !window.confirm('未提出の変更があります。破棄して月を切り替えますか？')) return;
     document.body.classList.add('loading');
     google.script.run
       .withSuccessHandler(function (payload) {
@@ -528,6 +559,186 @@
   function markDirty() {
     state.dirty = true;
     renderStatus();
+  }
+
+  /* ================================================================ swap requests */
+
+  // P.swap (gas/Code.gs::buildSwap_): this doctor's own slots, each with who could take it over.
+  // Only one slot's form is open at a time.
+  var GROUP_LABEL = { candidate: '交代候補', sub: '交代候補（指定医・非指定医が異なる）', other: 'その他の先生' };
+  var swapEditing = null;  // {slot, to, oc_to, comment} while a form is open; to: '' | 'none' | '<id>'
+
+  function swapWarning(slot, code) {
+    if (code === 'oc_needed') {
+      return '指定医が不在になるため、この日の' + slot.oc_label + '（指定医）が必要になります。';
+    }
+    if (code === 'oc_unneeded') {
+      return slot.main_label + 'の担当が指定医になるため、この日の' + slot.oc_label + 'は不要になります。';
+    }
+    return null;
+  }
+
+  function warnCode(slot, to) {
+    if (to === null) return slot.warn_clear;
+    var option = slot.options.filter(function (o) { return o.id === to; })[0];
+    return option ? option.warn : null;
+  }
+
+  function button(cls, label, onclick) {
+    var btn = el('button', 'btn small ' + cls, label);
+    btn.type = 'button';
+    btn.disabled = swapSending;
+    btn.onclick = onclick;
+    return btn;
+  }
+
+  function doctorSelect(options, firstLabel, value, withClear) {
+    var select = el('select');
+    select.appendChild(new Option(firstLabel, ''));
+    if (withClear) select.appendChild(new Option('担当なしにする', 'none'));
+    ['candidate', 'sub', 'other'].forEach(function (group) {
+      var members = options.filter(function (o) { return o.group === group; });
+      if (members.length === 0) return;
+      var node = el('optgroup');
+      node.label = GROUP_LABEL[group];
+      members.forEach(function (o) { node.appendChild(new Option(o.name, String(o.id))); });
+      select.appendChild(node);
+    });
+    select.value = value;
+    return select;
+  }
+
+  function field(label, control) {
+    var node = el('label', null, label);
+    node.appendChild(control);
+    return node;
+  }
+
+  function renderSwap() {
+    $('swap').hidden = !P.swap;
+    if (!P.swap) return;
+    var list = $('swap-list');
+    list.innerHTML = '';
+    if (P.swap.slots.length === 0) list.appendChild(el('p', 'swap-note', 'この月のご担当はありません。'));
+    P.swap.slots.forEach(function (slot) {
+      var row = el('div', 'swap-row');
+      row.setAttribute('data-slot', slot.slot);
+      var head = el('div', 'swap-head');
+      head.appendChild(el('span', 'swap-slot', slot.label));
+      row.appendChild(head);
+      if (swapEditing && swapEditing.slot === slot.slot) {
+        row.appendChild(swapForm(slot));
+      } else if (slot.request) {
+        var r = slot.request;
+        head.appendChild(el('span', 'swap-state', '申請中 → ' + r.to_name + (r.to === null ? '' : ' 先生')
+          + (r.oc_to_name ? '（' + slot.oc_label + ': ' + r.oc_to_name + ' 先生）' : '')));
+        var warning = swapWarning(slot, warnCode(slot, r.to));
+        if (warning && !r.oc_to_name) row.appendChild(el('p', 'swap-warn', warning));
+        var actions = el('div', 'swap-actions');
+        actions.appendChild(button('ghost', '申請を取り消す', function () { cancelSwapRequest(slot); }));
+        actions.appendChild(button('', '変更する', function () { editSwap(slot, r); }));
+        row.appendChild(actions);
+      } else {
+        head.appendChild(button('', '変更を申請', function () { editSwap(slot, null); }));
+      }
+      list.appendChild(row);
+    });
+    P.swap.applied.forEach(function (a) {
+      list.appendChild(el('p', 'swap-note', '反映済み: ' + a.label + ' → ' + a.to_name));
+    });
+  }
+
+  function editSwap(slot, request) {
+    swapEditing = {
+      slot: slot.slot,
+      to: !request ? '' : request.to === null ? 'none' : String(request.to),
+      oc_to: request && request.oc_to != null ? String(request.oc_to) : '',
+      comment: request ? request.comment : '',
+    };
+    renderSwap();
+  }
+
+  function chosenTo() {
+    return swapEditing.to === 'none' ? null : Number(swapEditing.to);
+  }
+
+  function swapForm(slot) {
+    var form = el('div', 'swap-form');
+    var to = doctorSelect(slot.options, '選択してください', swapEditing.to, slot.can_clear);
+    to.disabled = swapSending;
+    to.onchange = function () { swapEditing.to = to.value; renderSwap(); };
+    form.appendChild(field('交代後の担当者', to));
+
+    var code = swapEditing.to === '' ? null : warnCode(slot, chosenTo());
+    if (code) {
+      var askOc = code === 'oc_needed' && slot.oc_options;
+      var text = swapWarning(slot, code);
+      if (askOc) text += '担当する先生が決まっていれば、下で選んでください。';
+      else if (code === 'oc_needed') text += '指定医の先生との交代をご検討いただくか、調整の状況をコメントにご記入ください。';
+      form.appendChild(el('p', 'swap-warn', text));
+      if (askOc) {
+        var oc = doctorSelect(slot.oc_options, '未定', swapEditing.oc_to, false);
+        oc.disabled = swapSending;
+        oc.onchange = function () { swapEditing.oc_to = oc.value; };
+        form.appendChild(field(slot.oc_label + 'の担当者（指定医）', oc));
+      }
+    }
+
+    var comment = el('input');
+    comment.type = 'text';
+    comment.maxLength = 500;
+    comment.placeholder = '任意';
+    comment.value = swapEditing.comment;
+    comment.disabled = swapSending;
+    comment.oninput = function () { swapEditing.comment = comment.value; };
+    form.appendChild(field('コメント', comment));
+
+    var actions = el('div', 'swap-actions');
+    actions.appendChild(button('ghost', 'やめる', function () { swapEditing = null; renderSwap(); }));
+    actions.appendChild(button('primary', swapSending ? '送信中…' : '申請する', function () { sendSwap(slot); }));
+    form.appendChild(actions);
+    return form;
+  }
+
+  function sendSwap(slot) {
+    if (sending) return;
+    if (swapEditing.to === '') { toast('交代後の担当者を選択してください', true); return; }
+    var to = chosenTo();
+    var takesOc = warnCode(slot, to) === 'oc_needed' && slot.oc_options && swapEditing.oc_to !== '';
+    callSwap('申請しました。当直係が確認して反映します。', function (run, ym) {
+      run.submitSwap(ym, P.token, {
+        slot: slot.slot, to: to, oc_to: takesOc ? Number(swapEditing.oc_to) : null, comment: swapEditing.comment,
+      });
+    });
+  }
+
+  function cancelSwapRequest(slot) {
+    if (sending) return;
+    openModal('申請の取り消し', slot.label + ' の変更申請を取り消します。', '取り消す', function (choice) {
+      if (choice !== 'ok') return;
+      callSwap('申請を取り消しました。', function (run, ym) { run.cancelSwap(ym, P.token, slot.slot); });
+    });
+  }
+
+  function callSwap(message, call) {
+    sending = swapSending = true;
+    $('btn-submit').disabled = true;
+    var done = function () { sending = swapSending = false; $('btn-submit').disabled = false; };
+    var run = google.script.run
+      .withSuccessHandler(function (swap) {
+        done();
+        P.swap = swap;
+        swapEditing = null;
+        renderSwap();
+        toast(message);
+      })
+      .withFailureHandler(function (err) {
+        done();
+        renderSwap();
+        toast((err && err.message) || '送信に失敗しました。通信環境をご確認ください。', true);
+      });
+    call(run, P.ym);
+    renderSwap();
   }
 
   /* ================================================================ basic info */
@@ -810,7 +1021,7 @@
   $('btn-reset').onclick = onReset;
   $('btn-submit').onclick = onSubmit;
   window.addEventListener('beforeunload', function (e) {
-    if (state && state.dirty) { e.preventDefault(); e.returnValue = ''; }
+    if (state && (state.dirty || swapEditing)) { e.preventDefault(); e.returnValue = ''; }
   });
 
   // Served by Apps Script (doGet), the payload comes embedded in the page. As the static page
@@ -826,6 +1037,8 @@
       .withSuccessHandler(function (payload) {
         document.body.classList.remove('booting');
         init(payload);
+        // Links in the roster emails (script/swap.py::swap_urls) end in #swap.
+        if (window.location.hash === '#swap' && P.swap) $('swap').scrollIntoView();
       })
       .withFailureHandler(function (err) {
         fatal((err && err.message) || '読み込みに失敗しました。時間をおいて再度お試しください。');

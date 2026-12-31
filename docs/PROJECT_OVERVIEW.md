@@ -25,8 +25,8 @@ text doctors see is in Japanese). Each month it:
    scheduling rules.
 5. Shares the result: a human-readable Google Sheet, a provisional-roster email, events on a
    shared Google Calendar, and a final-roster email. Emails are only ever drafted, never sent.
-6. Applies shift-swap ("replacement") requests that doctors submit through a standing Google
-   Form, from the provisional roster until the end of the month.
+6. Applies shift-swap ("replacement") requests that doctors submit from their own survey
+   page, from the provisional roster until the end of the month.
 
 It is a personal automation tool: the author is also the operator. There is no server and no
 database. The operator uses a `PyQt5` desktop window (`python main.py`). Google Drive is the
@@ -215,27 +215,34 @@ both present is an error (trash the unused one). Both readers return the same sh
    `ver.<yyyymmdd>` (`_2`, `_3`, … on the same day), leaving earlier tabs alone because they may
    have been hand-edited. It overwrites the computed `score` tab.
 2. 確認依頼メール（暫定版）を下書き (`draft_dropin_notification`): the provisional-roster email,
-   linking to the sheet and to the swap-request form, with a correction deadline. Template
-   `dropin`.
+   linking to the sheet, with a correction deadline. Template `dropin`. For a web-app month it's
+   one personal draft per doctor, whose 変更申請 button opens that section of their own page
+   (`?t=…&ym=…#swap`), and it opens swap requests for the month (`publish_swap`). For a
+   Google-Form month it's one Bcc'd draft linking to the standing swap form.
 3. 変更内容を確認してカレンダーに公開: `preview_calendar` diffs the roster against the events
    already there (read-only). A dialog lists the additions, removals and changes, and only then
    does `update_calendar` publish the differences. The target calendar is `id_calendar` in
-   `config.json`. Each event carries substitute-candidate info and a link to the swap-request
-   form.
-4. 確定メールを下書き (`draft_fixed_notification`): the final-roster email, Bcc'd to active doctors
-   plus `config.json`'s `l_email_extra_fixed`. Template `fixed`.
+   `config.json`. Each event carries substitute-candidate info and says where to request a swap: the
+   doctor's own page (in words, never the personal link, since others can see the event), or the
+   Google Form's address for a Google-Form month. Existing events keep their old text.
+4. 確定メールを下書き (`draft_fixed_notification`): the final-roster email, drafted the same way,
+   plus one draft without a personal link to `config.json`'s `l_email_extra_fixed`. Template
+   `fixed`.
 
 **交代** (`build_replace_panel` → `script/replace.py`). This tab ignores the month selector. It
 covers this month and next month (`_swap_months`), whichever has a roster.
-1. 交代申請を確認 reads the standing swap-request form once (`read_replacement_requests`, form
-   at `dutyshift/result/replacement/replacement`).
+1. 交代申請を確認 first brings `swap.json` up to date for months whose roster already went out, then
+   reads the requests (`read_replacement_requests`): each month's `swap_request/` files from the
+   doctors' pages, and the standing Google Form (`dutyshift/result/replacement/replacement`) for as
+   long as `config.json` has `url_replace_form`.
 2. It runs `check_replacement` for each month. For each (date, duty), the latest request wins,
    and requests already reflected in the roster drop out.
 3. The table shows every pending request with its month, slot, current → new doctor and a note,
    one checkbox each. Rows that can't be applied are shown but can't be selected: no such slot
-   that day, or a name not on the roster. A blank new name means "leave the slot empty".
-   Breaking the designated-physician pairing (`_check_designation_pairing`) is a warning, not a
-   block.
+   that day, a name not on the roster, or a slot that changed hands after the request. A blank new name means "leave the slot empty".
+   A swap that makes an on-call doctor necessary (no 指定医 left) or unnecessary is a warning, not
+   a block (`script/swap.py::pairing_warnings`). It is judged again for the ticked rows only, and
+   listed in the confirmation dialog.
 4. 選択した交代を適用して反映 runs `replace_assignment` per month, refreshes each month's sheet,
    and for months already on the calendar shows the calendar diff for confirmation before
    publishing.
@@ -273,7 +280,8 @@ least-privilege scope list to `get_services`.
 | `script/assign.py` | 606 | The Stage-2 assignment MILP (`build_assign_model`/`optimize_assign`) and `optimize_count_and_assign` (both stages, infeasibility recovery, result export). |
 | `script/helper.py` | 1288 | Shared building blocks: <ul><li>`script/parameter.py` derivers: `duty_order`, `duty_jpn_labels`, `duty_time_table`, `class_duty_names`, `score_class_table`/`derive_score_class_constants`</li><li>`prep_calendar`</li><li>roster: `read_member`, `prep_member2`, `split_lim`, `member_sheet_name`, `ensure_member_sheet`</li><li>`load_drive_config`, `load_email_template`</li><li>`make_solver`, `warn_if_not_proven_optimal`</li><li>Stage 1 `optimize_count`</li><li>result extraction and scoring: `extract_assignment`, `extract_closeduty`, `convert_assignment`, `past_score`, `prep_assign_previous`</li><li>the 割当 grid: `load_assign_view`, `write_manual_assign`</li></ul> |
 | `script/notify.py` | 537 | `create_assignment_sheet`, `draft_dropin_notification`, `preview_calendar`, `update_calendar`, `draft_fixed_notification`, plus calendar helpers (`add_duty`, `delete_duty`, `list_duty`, `compare_event`). |
-| `script/replace.py` | 196 | `read_replacement_requests`, `check_replacement`, `replace_assignment`, `_check_designation_pairing`. |
+| `script/replace.py` | 179 | `read_replacement_requests`, `check_replacement`, `check_pairing`, `replace_assignment`. |
+| `script/swap.py` | 284 | Swap requests from the personal pages: `publish_swap`/`build_swap_spec` (`swap.json`), `read_swap_requests`, `swap_urls`; the shared rules `pairing_warnings` (on-call) and `swap_candidates` (代理候補, also used by the calendar). |
 | `script/drive_io.py` | 756 | The Drive data layer. <ul><li>OAuth: `get_credentials`, `get_services`, scope lists</li><li>folder resolution and caching: `DriveFolderCache`, `check_gdrive_path`, …</li><li>`read_csv`/`write_csv`, `read_member_matrix_csv`, `read_json`/`write_json`</li><li>Sheets: `read_gsheet`, `list_gsheet_tabs`, `copy_gsheet_tab`, `ensure_gsheet_tab`, `next_gsheet_tab_name`</li><li>`get_file_web_link`, `list_month_folders`</li><li>`month_folder_path`, `prep_drive_paths`</li></ul> No pipeline logic. |
 | `script/parameter.py` | 106 | Base data only (see [Data model](#data-model)): <ul><li>`dict_duty_info`, `dict_score_duty`, `dict_title_duty`, `dict_class_duty`, `dict_score_classes`</li><li>survey sections `l_form_section`, `l_title_ask_designation`/`l_title_ask_assign_twice`</li><li>`l_day_ect`, `ll_avoid_adjacent`, `l_title_fulltime`, `str_email_button_html`</li></ul> Google IDs, URLs and email wording live on Drive instead. |
 | `script/check.py` | 24 | Small availability sanity checks. |
@@ -318,7 +326,8 @@ survey_base_url` uses `config.json`'s `url_page`, falling back to `url_webapp`. 
 - `getPayload(token, ym)` returns one doctor's month. `loadContext_` checks the token's shape
   (`[A-Za-z0-9_-]{16,64}`), finds the doctor in `webform_index.json`, picks the month, and reads
   `webform.json`. `buildPayload_` slices out only that doctor's section, starting answer and
-  previous submission. A doctor is never sent other doctors' names, tokens or answers.
+  previous submission. A doctor is never sent other doctors' tokens, answers or
+  duties; colleagues' names appear only as choices for swapping their own slots (below).
 - `submitResponse(ym, token, answer)` takes the script lock and accepts only the open month. It
   re-validates everything (`validateAnswer_`; the page is not trusted):
   - every slot of the doctor's section must have 0/1/2;
@@ -358,6 +367,24 @@ doesn't know which way it was loaded.
 
 **Read-only months** (earlier months, or the newest one after it's closed) show the answer
 without the editing controls.
+
+### Swap requests (変更申請)
+
+The section appears on a month's page once Python has opened it (`"swap": true` on the month's
+index entry, set by the 確認依頼 draft, a calendar publish or 交代申請を確認) and stays until the end
+of that month, independently of whether the survey itself is closed.
+
+- It lists the doctor's **own** slots. For each they pick who takes over. Every active doctor can be
+  picked, since doctors may have agreed between themselves; the calendar's 代理候補 are grouped first.
+  An on-call slot can also be given up (担当なし). To trade slots, each doctor requests their own.
+- Picking someone whose 指定医 status differs shows whether an on-call doctor becomes necessary or
+  unnecessary. If one is needed and that slot is empty, the doctor can name who takes it.
+- `submitSwap` / `cancelSwap` (`doPost` actions `swap` / `swap_cancel`) re-check that the doctor
+  holds the slot, then write `swap_request/<id_member>.json` and a history copy. One request per slot;
+  a new one replaces it. Nothing changes in the roster until the operator applies it.
+- `swap.json` holds each slot's doctor, options and `since` (when a swap of it was last applied).
+  Requests older than `since` are done with. It is rewritten after an applied swap or a
+  re-optimization.
 
 ### Build, preview, deploy
 
@@ -525,7 +552,8 @@ Results are written only after both stages succeed.
 - **Google Forms**:
   - The availability form in form mode. `_parse_form_responses` matches Japanese question-text
     substrings.
-  - The standing swap-request form, `dutyshift/result/replacement/replacement`. Its question
+  - The standing swap-request form (superseded by the web app's 変更申請; read while
+    `url_replace_form` is set), `dutyshift/result/replacement/replacement`. Its question
     titles 交代する日付 / 交代する業務 / 交代後の担当者（敬称略） are read verbatim.
 - **Google Calendar**: one event per duty per doctor on `id_calendar`. `update_calendar`
   publishes only the differences.
@@ -547,9 +575,9 @@ dutyshift/
 ├── config/
 │   ├── member                 Google Sheet: member_<yyyymm> tabs + weekly tab
 │   ├── config.json            id_template_form, id_calendar, l_email_extra_fixed,
-│   │                          url_replace_form, url_webapp, url_page
+│   │                          url_replace_form (optional), url_webapp, url_page
 │   ├── webform_index.json     web app: {members: [{id_member, token}], months: [{ym, title,
-│   │                          deadline, members, closed_at?}] (newest first)}
+│   │                          deadline, members, closed_at?, swap?}] (newest first)}
 │   └── solver_presets.json    named 割当 presets
 ├── template/
 │   └── announce.json, reminder.json, dropin.json, fixed.json
@@ -559,7 +587,9 @@ dutyshift/
     └── <yyyy>/<mm>/              one month (e.g. result/2027/01/)
         ├── webform.json          web app: days, duties, sections, each doctor's starting answer
         ├── webform_response/     web app: <id_member>.json (latest) + history/
-        ├── webform_links.csv     web app: every doctor's URL (operator-side)
+        ├── swap.json            web app: slots, holders, who can take over (after the roster is out)
+        ├── swap_request/        web app: <id_member>.json (latest) + history/
+        ├── webform_links.csv    web app: every doctor's URL (operator-side)
         ├── form_<yyyymm>         Google Form (form mode only)
         ├── deadline.json         {str_deadline}
         ├── progress.json         {events: {assigned, replaced, sheet, dropin, calendar, fixed: UTC time}}
