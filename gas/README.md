@@ -18,7 +18,7 @@ that: Google rewrites the address to `.../macros/u/1/s/...` and shows "現在、
 
 | File | Role |
 |---|---|
-| `Code.gs` | `doPost` (JSON API for the static page: `payload` / `submit`), `doGet` (serves the page itself, for links sent before the static page), `getPayload` (one doctor's month), `submitResponse` (validates and saves an answer). |
+| `Code.gs` | `doPost` (JSON API for the static page: `payload` / `submit`), `doGet` (serves the page itself, for links sent before the static page), `getPayload` (one doctor's month), `submitResponse` (validates and saves an answer), `submitSwap` / `cancelSwap` (swap requests). |
 | `index.html` / `style.html` / `app.html` | The page: markup, CSS, and client JS. |
 | `appsscript.json` | Manifest: runs as the deploying user, accessible to anyone with the link. |
 | `build_page.py` | Builds the static page, `web/index.html`, pointed at `url_webapp` (`python gas/build_page.py`). |
@@ -94,6 +94,13 @@ from the editor as above.
    earlier month's, so nobody can change an answer after it was collected. *受付を再開* reopens it
    (e.g. for a late answer; collect again afterwards). Re-running Ask for the month also reopens
    it. The Google Form mode works the same way (the form stops or resumes accepting responses).
+
+4. Once the provisional roster goes out (通知・公開 tab), the month's page also shows **変更申請**: the
+   doctor's own slots, each with a choice of who takes over and an on-call warning when 指定医 status
+   changes. Requests land in `swap_request/<id_member>.json`; the 交代 tab lists them and applies the
+   ones you tick. The old swap Google Form is still read for as long as `config.json` has
+   `url_replace_form`. Remove that key once nobody uses the form (it is still needed for a month
+   surveyed by Google Form).
 
 To revoke a URL (e.g. a link was forwarded by mistake), delete that doctor's entry from
 `members` in `webform_index.json`, then re-run Ask. They get a new token, and so a new URL.

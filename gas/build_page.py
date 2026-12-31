@@ -48,7 +48,9 @@ SHIM = """<script>
       withSuccessHandler: function (f) { ok = f; return r; },
       withFailureHandler: function (f) { ng = f; return r; },
       getPayload: function (token, ym) { call({ action: 'payload', t: token, ym: ym }); },
-      submitResponse: function (ym, token, answer) { call({ action: 'submit', ym: ym, t: token, answer: answer }); }
+      submitResponse: function (ym, token, answer) { call({ action: 'submit', ym: ym, t: token, answer: answer }); },
+      submitSwap: function (ym, token, request) { call({ action: 'swap', ym: ym, t: token, request: request }); },
+      cancelSwap: function (ym, token, slot) { call({ action: 'swap_cancel', ym: ym, t: token, slot: slot }); }
     };
     return r;
   }

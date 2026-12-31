@@ -16,9 +16,15 @@
  *   result/<yyyy>/<mm>/webform_response/<id_member>.json
  *                                 written here on every submission (latest answer only), plus
  *                                 one timestamped copy per submission in .../history/.
+ *   result/<yyyy>/<mm>/swap.json  written by Python (script/swap.py) once the month's roster is
+ *                                 out ("swap": true on its index entry): every slot, who holds
+ *                                 it and who could take it over.
+ *   result/<yyyy>/<mm>/swap_request/<id_member>.json
+ *                                 written here: that doctor's swap requests (変更申請), one per
+ *                                 slot, plus one timestamped copy per change in .../history/.
  *
  * Two ways in, the same data behind both:
- *   - doPost: a JSON API ({action: 'payload'|'submit', ...}) for the static answer page
+ *   - doPost: a JSON API ({action: 'payload'|'submit'|'swap'|'swap_cancel', ...}) for the static answer page
  *     (gas/build_page.py, hosted on GitHub Pages). That page calls it with fetch and no cookies,
  *     so it works for a doctor signed in to several Google accounts -- opening /exec directly in
  *     a browser then gets rewritten to .../macros/u/1/s/... and fails ("ファイルを開くことが
@@ -28,7 +34,9 @@
  * Either way a doctor's URL is <page>?t=<token>, the same every month; &ym=<yyyymm> picks a month
  * (default: the newest one they are part of). The token is the only credential:
  * it selects the doctor, and this script only ever sends a doctor their own data -- never other
- * doctors' names, tokens or answers.
+ * doctors' tokens, answers or duties. The one exception is what a swap needs, the same the shared
+ * calendar already shows: for the doctor's own slots, colleagues' names and which of them are
+ * 交代候補.
  */
 
 const ROOT_FOLDER_NAME = 'dutyshift';
@@ -36,6 +44,9 @@ const SPEC_FILENAME = 'webform.json';
 const INDEX_FILENAME = 'webform_index.json';
 const RESPONSE_FOLDER_NAME = 'webform_response';
 const HISTORY_FOLDER_NAME = 'history';
+const SWAP_FILENAME = 'swap.json';
+const SWAP_REQUEST_FOLDER_NAME = 'swap_request';
+const MAX_COMMENT_LENGTH = 500;
 const MAX_REQUEST_LENGTH = 2000;
 // Optional Script Property: the dutyshift folder's Drive id, if it isn't a top-level
 // "dutyshift" folder in My Drive.
@@ -60,8 +71,8 @@ function doGet(e) {
 }
 
 /** The static page's API (gas/build_page.py). Body: a JSON string, sent as text/plain so the
- * browser makes no CORS preflight -- {action: 'payload', t, ym?} or {action: 'submit', t, ym,
- * answer}. Always answers 200 with {ok: true, result} or {ok: false, error: <message to show>}. */
+ * browser makes no CORS preflight -- {action: 'payload', t, ym?}, {action: 'submit', t, ym,
+ * answer}, {action: 'swap', t, ym, request} or {action: 'swap_cancel', t, ym, slot}. Always answers 200 with {ok: true, result} or {ok: false, error: <message to show>}. */
 function doPost(e) {
   let body;
   try {
@@ -77,9 +88,15 @@ function doPost(e) {
     if (body.action === 'submit') {
       return json_({ ok: true, result: submitResponse(String(body.ym || ''), body.t, body.answer) });
     }
+    if (body.action === 'swap') {
+      return json_({ ok: true, result: submitSwap(String(body.ym || ''), body.t, body.request) });
+    }
+    if (body.action === 'swap_cancel') {
+      return json_({ ok: true, result: cancelSwap(String(body.ym || ''), body.t, String(body.slot || '')) });
+    }
     return json_({ ok: false, error: '不正なリクエストです。' });
   } catch (err) {
-    // getPayload/submitResponse only ever throw a message meant for the doctor.
+    // These functions only ever throw a message meant for the doctor.
     return json_({ ok: false, error: (err && err.message) || 'エラーが発生しました。' });
   }
 }
@@ -120,6 +137,61 @@ function submitResponse(ym, token, answer) {
   }
 }
 
+/** Called from the page: ask for another doctor to take over one of this doctor's own slots.
+ * request: {slot: '<date>_<duty>', to: id_member | null (leave an on-call slot empty),
+ * oc_to: id_member | null (who takes the on-call slot the swap makes necessary), comment}.
+ * Replaces an earlier request for the same slot. Returns the new swap section (buildSwap_). */
+function submitSwap(ym, token, request) {
+  return changeSwap_(ym, token, function (ctx, spec, requests, now) {
+    const clean = validateSwap_(ctx, spec, request);
+    clean.record.requested_at = now.toISOString();
+    requests[clean.slot] = clean.record;
+  });
+}
+
+/** Called from the page: withdraw the request for one slot. Returns the new swap section. */
+function cancelSwap(ym, token, slot) {
+  return changeSwap_(ym, token, function (ctx, spec, requests) {
+    if (!hasOwn_(requests, slot)) throw userError_('この申請は見つかりません。ページを読み込み直してください。');
+    if (!isPending_(ctx, spec, slot, requests[slot])) {
+      throw userError_('この申請はすでに処理されているため、取り消せません。');
+    }
+    delete requests[slot];
+  });
+}
+
+/** Read this doctor's request file, let change(ctx, spec, requests, now) edit it, write it back. */
+function changeSwap_(ym, token, change) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(20000);
+    const ctx = loadContext_(token, ym);
+    if (ctx.ym !== ym || !ctx.swapOpen) throw userError_('この月の変更申請は受け付けていません。');
+    const spec = readJson_(ctx.monthFolder, SWAP_FILENAME);
+    if (!spec) throw userError_('この月の変更申請は受け付けていません。');
+    const folder = getOrCreateFolder_(ctx.monthFolder, SWAP_REQUEST_FOLDER_NAME);
+    const id = String(ctx.member.id_member);
+    const record = readJson_(folder, id + '.json') || { requests: {} };
+    const now = new Date();
+    change(ctx, spec, record.requests, now);
+    const json = JSON.stringify({
+      version: 1, id_member: ctx.member.id_member, name: ctx.member.name,
+      updated_at: now.toISOString(), requests: record.requests,
+    }, null, 2);
+    writeFile_(folder, id + '.json', json);
+    const stamp = Utilities.formatDate(now, 'Asia/Tokyo', 'yyyyMMdd_HHmmss');
+    getOrCreateFolder_(folder, HISTORY_FOLDER_NAME)
+      .createFile(id + '_' + stamp + '.json', json, MimeType.PLAIN_TEXT);
+    return buildSwap_(ctx, spec, record.requests);
+  } catch (err) {
+    if (err && err.isUser) throw new Error(err.message);
+    console.error(err && err.stack || err);
+    throw new Error('申請の保存中にエラーが発生しました。時間をおいて再度お試しください。');
+  } finally {
+    lock.releaseLock();
+  }
+}
+
 /** Called from the page on load (static page) and by its month switcher. Returns the same
  * payload doGet embeds. */
 function getPayload(token, ym) {
@@ -152,6 +224,12 @@ function isOpen_(month, allMonths) {
   return month.ym === allMonths[0].ym && !month.closed_at;
 }
 
+/** Swaps can be requested once Python has opened them for the month (script/swap.py::
+ * publish_swap, when the provisional roster goes out), until the end of that month. */
+function isSwapOpen_(month) {
+  return !!month.swap && month.ym >= Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyyMM');
+}
+
 function loadContext_(token, ym) {
   if (!/^[A-Za-z0-9_-]{16,64}$/.test(String(token || ''))) {
     throw userError_('URL が正しくありません。お送りしたメールのリンクから開いてください。');
@@ -179,7 +257,10 @@ function loadContext_(token, ym) {
   return {
     ym: current.ym,
     editable: isOpen_(current, allMonths),
-    months: months.map(function (m) { return { ym: m.ym, editable: isOpen_(m, allMonths) }; }),
+    swapOpen: isSwapOpen_(current),
+    months: months.map(function (m) {
+      return { ym: m.ym, editable: isOpen_(m, allMonths), swap: isSwapOpen_(m) };
+    }),
     monthFolder: monthFolder,
     spec: spec,
     member: {
@@ -190,7 +271,8 @@ function loadContext_(token, ym) {
   };
 }
 
-/** Everything one doctor's page needs, and nothing about anyone else. */
+/** Everything one doctor's page needs, and nothing about anyone else beyond what a swap of their
+ * own slots needs (buildSwap_). */
 function buildPayload_(ctx) {
   const spec = ctx.spec;
   const section = ctx.section;
@@ -232,7 +314,71 @@ function buildPayload_(ctx) {
       };
     }),
     previous: readPrevious_(ctx),
+    swap: readSwap_(ctx),
   };
+}
+
+/** The page's 変更申請 section, or null while swaps aren't open for this month. */
+function readSwap_(ctx) {
+  if (!ctx.swapOpen) return null;
+  const spec = readJson_(ctx.monthFolder, SWAP_FILENAME);
+  if (!spec) return null;
+  const it = ctx.monthFolder.getFoldersByName(SWAP_REQUEST_FOLDER_NAME);
+  const record = it.hasNext() ? readJson_(it.next(), String(ctx.member.id_member) + '.json') : null;
+  return buildSwap_(ctx, spec, (record && record.requests) || {});
+}
+
+/** {slots: this doctor's own slots with the doctors who could take each and their pending
+ * request if any, applied: their requests the roster already reflects}. */
+function buildSwap_(ctx, spec, requests) {
+  const names = memberNames_(spec);
+  const slots = [];
+  Object.keys(spec.slots).forEach(function (key) {
+    const slot = spec.slots[key];
+    if (!isOwn_(ctx, slot)) return;
+    const named = function (o) { return { id: o.id, name: names[o.id], group: o.group, warn: o.warn || null }; };
+    slots.push({
+      slot: key,
+      label: slot.label,
+      duty: key.split('_')[1],
+      main_label: slot.main_label || null,
+      oc_label: slot.oc_label || null,
+      options: slot.options.map(named),
+      can_clear: !!slot.can_clear,
+      warn_clear: slot.warn_clear || null,
+      oc_options: slot.oc_options ? slot.oc_options.map(named) : null,
+      request: hasOwn_(requests, key) && isPending_(ctx, spec, key, requests[key]) ? requests[key] : null,
+    });
+  });
+  const applied = Object.keys(requests).filter(function (key) {
+    const slot = hasOwn_(spec.slots, key) ? spec.slots[key] : null;
+    return slot && !isOwn_(ctx, slot) && slot.id_member === requests[key].to;
+  }).map(function (key) {
+    return { label: requests[key].label, to_name: requests[key].to_name };
+  });
+  return { slots: slots, applied: applied };
+}
+
+function memberNames_(spec) {
+  const names = {};
+  spec.members.forEach(function (m) { names[m.id_member] = m.name; });
+  return names;
+}
+
+function isOwn_(ctx, slot) {
+  return slot.id_member !== null && String(slot.id_member) === String(ctx.member.id_member);
+}
+
+/** Still waiting for the operator: the doctor still holds the slot, and no swap of it has been
+ * applied since ("since" is the time of the last one). */
+function isPending_(ctx, spec, key, request) {
+  const slot = hasOwn_(spec.slots, key) ? spec.slots[key] : null;
+  return !!slot && isOwn_(ctx, slot)
+    && !(slot.since && new Date(request.requested_at) < new Date(slot.since));
+}
+
+function hasOwn_(obj, key) {
+  return Object.prototype.hasOwnProperty.call(obj, key);
 }
 
 function readPrevious_(ctx) {
@@ -299,6 +445,46 @@ function validateAnswer_(ctx, answer) {
     designation: designation,
     assign_twice: assignTwice,
     request: String(answer.request || '').trim().slice(0, MAX_REQUEST_LENGTH),
+  };
+}
+
+
+/** Only the doctor's own slots, only doctors on the roster. Who can take a slot is not limited to
+ * the 交代候補: doctors may have agreed on it between themselves. */
+function validateSwap_(ctx, spec, request) {
+  if (!request || typeof request !== 'object') throw userError_('申請の形式が正しくありません。');
+  const key = String(request.slot || '');
+  const slot = hasOwn_(spec.slots, key) ? spec.slots[key] : null;
+  if (!slot || !isOwn_(ctx, slot)) {
+    throw userError_('この枠の担当者が変わっています。ページを読み込み直してください。');
+  }
+  const names = memberNames_(spec);
+  let toName = '担当なし';
+  let option = null;
+  if (request.to === null) {
+    if (!slot.can_clear) throw userError_('交代後の担当者を選択してください。');
+  } else {
+    option = slot.options.filter(function (o) { return o.id === request.to; })[0];
+    if (!option) throw userError_('交代後の担当者を選択してください。');
+    toName = names[option.id];
+  }
+  let ocTo = null;
+  if (request.oc_to !== null && request.oc_to !== undefined && option && option.warn === 'oc_needed') {
+    if (!(slot.oc_options || []).some(function (o) { return o.id === request.oc_to; })) {
+      throw userError_('オンコールの担当者を選択し直してください。');
+    }
+    ocTo = request.oc_to;
+  }
+  return {
+    slot: key,
+    record: {
+      label: slot.label,
+      to: request.to,
+      to_name: toName,
+      oc_to: ocTo,
+      oc_to_name: ocTo === null ? null : names[ocTo],
+      comment: String(request.comment || '').trim().slice(0, MAX_COMMENT_LENGTH),
+    },
   };
 }
 

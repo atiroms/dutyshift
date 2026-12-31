@@ -6,6 +6,8 @@ import pandas as pd, datetime as dt
 from script.helper import read_member, load_drive_config, load_email_template, duty_time_table
 from script.parameter import str_email_button_html, dict_duty_info
 from script.progress import mark_progress
+from script.swap import publish_swap, swap_urls, swap_candidates
+from script.webform import norm_id_member
 from script.drive_io import (
     get_services, prep_drive_paths, read_csv, read_member_matrix_csv, ensure_gsheet_tab, next_gsheet_tab_name,
     get_file_web_link,
@@ -198,102 +200,101 @@ def _assignment_sheet_filename(year_plan, month_plan):
     return 'assignment_{:04d}{:02d}'.format(year_plan, month_plan)
 
 
-def _button_pair(services, id_config, url_sheet, dict_email):
-    """Build the two HTML buttons every drop-in/fixed notification body embeds: {button} (links
-    to the assignment Google Sheet) and {button_replace} (links to the shift-swap request form,
-    dutyshift/config/config.json's url_replace_form -- see script/helper.py::load_drive_config)."""
-    url_replace_form = load_drive_config(services.drive, id_config)['url_replace_form']
+# Shown instead of the personal 変更申請 button where a personal link can't go: the extra
+# recipients' copy of the final email, and calendar events (which everyone on the calendar sees).
+STR_REPLACE_PERSONAL = '希望調査と同じ、各先生の個人ページの「変更申請」から'
+STR_REPLACE_NO_LINK = '（変更申請は、' + STR_REPLACE_PERSONAL + '行えます）'
+
+
+def _draft_notification(services, dp, name_template, year_plan, month_plan, url_sheet, l_email_extra=(), **dict_format):
+    """Draft (never send) one roster email from dutyshift/template/<name_template>.json to every
+    active doctor. {button} links to the assignment sheet, {button_replace} to where swaps are
+    requested. Returns the number of drafts made.
+
+    Month surveyed with the web app: one personal draft per doctor, {button_replace} opening the
+    変更申請 section of their own page ({name} is available too), plus one draft to l_email_extra
+    without a personal link. Month surveyed by Google Form (no personal pages): one draft Bcc'd to
+    everyone, {button_replace} opening the standing Google Form (config.json's url_replace_form)."""
+    dict_config = load_drive_config(services.drive, dp.id_config)
+    dict_email = load_email_template(services.drive, dp.cache.get_or_create(services.drive, 'dutyshift/template'), name_template)
+    d_member = read_member(services.drive, services.sheets, dp.id_config, year_plan, month_plan)
+    d_active = d_member.loc[d_member['active'] == True, :]
+    has_email = d_active['email'].map(lambda email: isinstance(email, str) and bool(email.strip()))
+    if not has_email.all():
+        print('[WARNING] No email on file -- excluded:', ', '.join(d_active.loc[~has_email, 'name_jpn_full']))
+    d_active = d_active.loc[has_email]
+    l_email_extra = [email for email in l_email_extra if email not in d_active['email'].tolist()]
     str_button = str_email_button_html.format(url=url_sheet, label=dict_email['button_label'])
-    str_button_replace = str_email_button_html.format(url=url_replace_form, label=dict_email['button_label_replace'])
-    return str_button, str_button_replace
+
+    def button_replace(url):
+        return str_email_button_html.format(url=url, label=dict_email['button_label_replace'])
+
+    def draft(header, address, str_button_replace, name):
+        dict_field = dict(year=year_plan, month=month_plan, name=name, **dict_format)
+        message = MIMEText(dict_email['body'].format(button=str_button, button_replace=str_button_replace, **dict_field), 'html')
+        message[header] = address
+        message['subject'] = dict_email['subject'].format(**dict_field)
+        str_raw = base64.urlsafe_b64encode(message.as_bytes()).decode()
+        services.gmail.users().drafts().create(userId='me', body={'message': {'raw': str_raw}}).execute()
+
+    # Opens the 変更申請 section first, so the links in the drafts work.
+    if not publish_swap(services, dp, year_plan, month_plan, open_page=True):
+        l_email = d_active['email'].tolist() + l_email_extra
+        if not l_email:
+            print('No recipients with an email on file -- nothing drafted.')
+            return 0
+        if not dict_config.get('url_replace_form'):
+            raise KeyError("This month was surveyed by Google Form, so swaps are requested by Google Form too, but "
+                           "dutyshift/config/config.json has no 'url_replace_form'.")
+        draft('bcc', ', '.join(l_email), button_replace(dict_config['url_replace_form']), '')
+        print('Drafted one email to', len(l_email), 'recipient(s) (not sent).')
+        return 1
+
+    dict_url = swap_urls(services, dp, dict_config, year_plan, month_plan)
+    n_draft = 0
+    for _, row in d_active.iterrows():
+        url = dict_url.get(norm_id_member(row['id_member']))
+        if url is None:
+            print('[WARNING] No personal page (not in the survey), drafted without a swap link:', row['name_jpn_full'])
+        draft('to', row['email'].strip(), button_replace(url) if url else STR_REPLACE_NO_LINK, row['name_jpn_full'])
+        n_draft += 1
+    if l_email_extra:
+        draft('bcc', ', '.join(l_email_extra), STR_REPLACE_NO_LINK, '')
+        print('Drafted one email to', len(l_email_extra), 'extra recipient(s), without a personal link (not sent).')
+    print('Drafted', n_draft, 'personal email(s) (not sent).')
+    return n_draft + bool(l_email_extra)
 
 
 def draft_dropin_notification(config, year_plan, month_plan, str_deadline):
-    """Draft a notification email to active doctors linking to this month's assignment Google
-    Sheet, meant to be sent while the roster is still a work-in-progress draft -- i.e. any time
-    after 'Create Assignment Sheet' and before 'Publish to Calendar'. str_deadline (the
-    correction deadline set next to the 'Draft Drop-in Notification' button, see
-    script/gui.py::build_notify_panel) is embedded in the subject."""
+    """Draft the provisional-roster email to active doctors, linking to this month's assignment
+    Google Sheet, meant to be sent any time after 'Create Assignment Sheet' and before 'Publish to
+    Calendar'. str_deadline (the correction deadline set next to the button, see
+    script/gui.py::build_notify_panel) is available to the template as {deadline}. Also opens
+    swap requests for this month on the doctors' pages (see _draft_notification)."""
     services = get_services(config, SCOPE_DRIVE_GMAIL)
     dp = prep_drive_paths(config, services, year_plan, month_plan, prefix_dir='', make_data_dir=False)
-
-    print('[1/2] Looking up the assignment sheet...')
-    filename = _assignment_sheet_filename(year_plan, month_plan)
-    url_sheet = get_file_web_link(services.drive, dp.id_month, filename)
+    url_sheet = get_file_web_link(services.drive, dp.id_month, _assignment_sheet_filename(year_plan, month_plan))
     if not url_sheet:
         print('Assignment sheet not found -- run "Create Assignment Sheet" first.')
         return
-
-    print('[2/2] Drafting notification email...')
-    id_config = dp.id_config
-    d_member = read_member(services.drive, services.sheets, id_config, year_plan, month_plan)
-    d_member_active = d_member.loc[d_member['active'] == True, :]
-    l_email_active = [email for email in d_member_active['email'].tolist()
-                      if isinstance(email, str) and email.strip()]
-    n_missing_email = len(d_member_active) - len(l_email_active)
-    if n_missing_email > 0:
-        print('[WARNING]', n_missing_email, 'active doctor(s) have no email on file -- excluded from the draft.')
-    if len(l_email_active) == 0:
-        print('No active doctors with an email on file -- skipping notification email draft.')
-        return
-
-    id_template = dp.cache.get_or_create(services.drive, 'dutyshift/template')
-    dict_email = load_email_template(services.drive, id_template, 'dropin')
-    str_button, str_button_replace = _button_pair(services, id_config, url_sheet, dict_email)
-    str_body = dict_email['body'].format(button=str_button, button_replace=str_button_replace,
-                                         deadline=str_deadline, year=year_plan, month=month_plan)
-    message = MIMEText(str_body, 'html')
-    message['bcc'] = ', '.join(l_email_active)
-    message['subject'] = dict_email['subject'].format(deadline=str_deadline, year=year_plan, month=month_plan)
-    str_raw = base64.urlsafe_b64encode(message.as_bytes()).decode()
-    services.gmail.users().drafts().create(userId='me', body={'message': {'raw': str_raw}}).execute()
-    print('Drafted drop-in notification email to', len(l_email_active), 'active doctor(s) (not sent).')
-    mark_progress(services.drive, dp.id_month, 'dropin')
+    if _draft_notification(services, dp, 'dropin', year_plan, month_plan, url_sheet, deadline=str_deadline):
+        mark_progress(services.drive, dp.id_month, 'dropin')
     print('Done')
 
 
 def draft_fixed_notification(config, year_plan, month_plan):
-    """Draft a notification email to active doctors plus any extra recipients configured in
-    dutyshift/config/config.json's l_email_extra_fixed (see script/helper.py::load_drive_config),
-    announcing the finalized duty roster and linking to this month's assignment Google Sheet."""
+    """Draft the final-roster email to active doctors plus the extra recipients in
+    dutyshift/config/config.json's l_email_extra_fixed, linking to this month's assignment Google
+    Sheet (see _draft_notification)."""
     services = get_services(config, SCOPE_DRIVE_GMAIL)
     dp = prep_drive_paths(config, services, year_plan, month_plan, prefix_dir='', make_data_dir=False)
-
-    print('[1/2] Looking up the assignment sheet...')
-    filename = _assignment_sheet_filename(year_plan, month_plan)
-    url_sheet = get_file_web_link(services.drive, dp.id_month, filename)
+    url_sheet = get_file_web_link(services.drive, dp.id_month, _assignment_sheet_filename(year_plan, month_plan))
     if not url_sheet:
         print('Assignment sheet not found -- run "Create Assignment Sheet" first.')
         return
-
-    print('[2/2] Drafting notification email...')
-    id_config = dp.id_config
-    l_email_extra = load_drive_config(services.drive, id_config).get('l_email_extra_fixed', [])
-    d_member = read_member(services.drive, services.sheets, id_config, year_plan, month_plan)
-    d_member_active = d_member.loc[d_member['active'] == True, :]
-    l_email_active = [email for email in d_member_active['email'].tolist()
-                      if isinstance(email, str) and email.strip()]
-    n_missing_email = len(d_member_active) - len(l_email_active)
-    if n_missing_email > 0:
-        print('[WARNING]', n_missing_email, 'active doctor(s) have no email on file -- excluded from the draft.')
-    l_email_all = l_email_active + [email for email in l_email_extra if email not in l_email_active]
-    if len(l_email_all) == 0:
-        print('No recipients (active doctors or configured extras) with an email on file -- skipping notification email draft.')
-        return
-
-    id_template = dp.cache.get_or_create(services.drive, 'dutyshift/template')
-    dict_email = load_email_template(services.drive, id_template, 'fixed')
-    str_button, str_button_replace = _button_pair(services, id_config, url_sheet, dict_email)
-    str_body = dict_email['body'].format(button=str_button, button_replace=str_button_replace,
-                                         year=year_plan, month=month_plan)
-    message = MIMEText(str_body, 'html')
-    message['bcc'] = ', '.join(l_email_all)
-    message['subject'] = dict_email['subject'].format(year=year_plan, month=month_plan)
-    str_raw = base64.urlsafe_b64encode(message.as_bytes()).decode()
-    services.gmail.users().drafts().create(userId='me', body={'message': {'raw': str_raw}}).execute()
-    print('Drafted fixed notification email to', len(l_email_all), 'recipient(s) (',
-         len(l_email_active), 'active doctor(s) +', len(l_email_extra), 'extra) (not sent).')
-    mark_progress(services.drive, dp.id_month, 'fixed')
+    l_email_extra = load_drive_config(services.drive, dp.id_config).get('l_email_extra_fixed', [])
+    if _draft_notification(services, dp, 'fixed', year_plan, month_plan, url_sheet, l_email_extra):
+        mark_progress(services.drive, dp.id_month, 'fixed')
     print('Done')
 
 
@@ -318,13 +319,18 @@ def compare_event(d_assign_date_duty, d_event_exist):
 def update_calendar(config, year_plan, month_plan, num_retries=5):
     services = get_services(config, SCOPE_DRIVE_CALENDAR)
     dp = prep_drive_paths(config, services, year_plan, month_plan, prefix_dir='', make_data_dir=False)
-    # id_calendar (target Google Calendar) and url_replace_form (embedded in each event's
-    # description) live on Drive (dutyshift/config/config.json), not in code -- see
-    # script/helper.py::load_drive_config. Read fresh on every publish.
+    # id_calendar (target Google Calendar) lives on Drive (dutyshift/config/config.json), not in
+    # code -- see script/helper.py::load_drive_config. Read fresh on every publish.
     id_config = dp.id_config
     dict_drive_config = load_drive_config(services.drive, id_config)
     id_calendar = dict_drive_config['id_calendar']
-    url_replace_form = dict_drive_config['url_replace_form']
+    # Where each event's description says to request a swap: the doctor's own page -- in words,
+    # never their link, since everyone on the calendar sees it -- or the Google Form for a month
+    # surveyed by Google Form.
+    if publish_swap(services, dp, year_plan, month_plan, open_page=True):
+        str_replace = STR_REPLACE_PERSONAL
+    else:
+        str_replace = dict_drive_config.get('url_replace_form', '当直係まで')
     d_member = read_csv(services.drive, dp.id_month, 'member.csv')
 
     # Access calendar
@@ -352,7 +358,7 @@ def update_calendar(config, year_plan, month_plan, num_retries=5):
     # randomized-exponential-backoff to each call (see script/parameter.py::n_retry_calendar),
     # a genuine rate-limit hit is retried in place within seconds rather than needing a
     # preventive multi-minute pause between member-sized batches.
-    l_result_add = add_duty(service_calendar, id_calendar, d_date_duty_add, d_member, d_time_duty, d_availability, num_retries, url_replace_form)
+    l_result_add = add_duty(service_calendar, id_calendar, d_date_duty_add, d_member, d_time_duty, d_availability, num_retries, str_replace)
     # A 'change' (same slot, different doctor) is carried out as a delete + re-add above, but
     # reported here as one overwrite.
     print('Calendar updated: {} created, {} overwritten, {} deleted.'.format(
@@ -374,10 +380,9 @@ def update_calendar(config, year_plan, month_plan, num_retries=5):
 
 
 def add_duty(service, id_calendar, d_date_duty, d_member, d_time_duty, d_availability, num_retries=5,
-            url_replace_form='https://forms.gle/oxvdt8CNkW6iPPFm6'):
+            str_replace=STR_REPLACE_PERSONAL):
 
-    #d_member['id_member'] = d_member.index
-    #d_member = d_member.reset_index()
+    dict_name = {int(i): n.replace('　', ' ') for i, n in zip(d_member['id_member'], d_member['name_jpn_full'])}
     d_date_duty = pd.merge(d_date_duty, d_member[['id_member','name_jpn_full','email']], on='id_member', how='left')
     d_date_duty = pd.merge(d_date_duty, d_time_duty, on='duty', how='left')
 
@@ -398,33 +403,16 @@ def add_duty(service, id_calendar, d_date_duty, d_member, d_time_duty, d_availab
                 dt.timedelta(hours=int(str_start[0:2]), minutes=int(str_start[3:5]))).isoformat()
         t_end = (dt.datetime(year=year, month=month, day=date) +\
                 dt.timedelta(hours=int(str_end[0:2]), minutes=int(str_end[3:5]))).isoformat()
-        s_id_member_proxy = d_availability.loc[d_availability.index == date_duty,:].reset_index(drop=True).squeeze().iloc[1:]
-
-        l_id_member_proxy = [int(id) for id in s_id_member_proxy.loc[s_id_member_proxy > 0].index.tolist()]
-        d_member_proxy = d_member.loc[d_member['id_member'].isin(l_id_member_proxy),['id_member', 'name_jpn_full', 'designation']]
-        # Consider designation status for day and night
-        if duty in ['day','night']:
-            designation_member = d_member.loc[d_member['id_member'] == id_member, 'designation'].tolist()[0]
-            l_id_member_proxy = d_member_proxy.loc[d_member_proxy['designation'] == designation_member, 'id_member'].tolist()
-            l_id_member_proxy_sub = d_member_proxy.loc[d_member_proxy['designation'] != designation_member, 'id_member'].tolist()
-        else:
-            l_id_member_proxy_sub = []
-        l_id_member_proxy = [id for id in l_id_member_proxy if id != id_member]
-        if len(l_id_member_proxy) > 0:
-            l_member_proxy = d_member_proxy.loc[d_member_proxy['id_member'].isin(l_id_member_proxy),'name_jpn_full'].tolist()
-            l_member_proxy = [name.replace('　',' ') for name in l_member_proxy]
-            str_member_proxy = ','.join(l_member_proxy)
-        else:
-            str_member_proxy = ''
-        if len(l_id_member_proxy_sub) > 0:
-            l_member_proxy_sub = d_member_proxy.loc[d_member_proxy['id_member'].isin(l_id_member_proxy_sub),'name_jpn_full'].tolist()
-            l_member_proxy_sub = [name.replace('　',' ') for name in l_member_proxy_sub]
-            str_member_proxy = str_member_proxy + '(,' + ','.join(l_member_proxy_sub) + ')'
+        # Same designation first; for day/night the others follow in parentheses.
+        l_id_proxy, l_id_proxy_sub = swap_candidates(date_duty, id_member, d_availability, d_member)
+        str_member_proxy = ','.join(dict_name[i] for i in l_id_proxy)
+        if l_id_proxy_sub:
+            str_member_proxy += '(,' + ','.join(dict_name[i] for i in l_id_proxy_sub) + ')'
         if str_member_proxy == '':
-            str_member_proxy == 'なし'
+            str_member_proxy = 'なし'
 
         description = name_member + '先生ご担当\n代理候補(敬称略): ' + str_member_proxy +\
-                    '\n変更申請: ' + url_replace_form +\
+                    '\n変更申請: ' + str_replace +\
                     '\nhttps://github.com/atiroms/dutyshift で自動生成'
 
         body_event = {'summary': title_duty,

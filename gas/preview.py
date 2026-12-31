@@ -1,7 +1,8 @@
 """Render the web app's page locally, with sample data and no Google account involved -- for
 working on its design without redeploying. Writes gas/preview.html (gitignored); open it in a
 browser. The page shows two months: --ym (open for answers) and the month before it (closed,
-with a sample answer). The sample doctor's registered weekly schedule rules out 火AM, 木PM on
+with a sample answer, and with swap requests open: a made-up roster in which the sample doctor
+holds a few slots). The sample doctor's registered weekly schedule rules out 火AM, 木PM on
 odd weeks, and 金当直, so those cells start at ×. Server calls are stubbed: "提出する" just logs the answer to the browser
 console, and the month switcher swaps between the two sample months.
 
@@ -24,6 +25,7 @@ from script.parameter import (
     dict_score_duty, dict_class_duty, l_day_ect, day_em, l_week_em, l_form_section,
 )
 from script.webform import build_webform_spec, norm_id_member
+from script.swap import build_swap_spec
 from build_page import assemble  # gas/ is on sys.path: this file's own folder
 
 # A made-up registered weekly schedule, in read_weekly_schedule's shape: (wday, slot) -> 'all' or
@@ -39,6 +41,26 @@ window.google = { script: { run: (function () {
     submitResponse: function (ym, token, answer) {
       console.log('submitResponse', ym, token, answer);
       setTimeout(function () { ok({ submitted_at: new Date().toISOString() }); }, 600);
+    },
+    submitSwap: function (ym, token, request) {
+      console.log('submitSwap', ym, token, request);
+      var swap = window.PREVIEW_PAYLOADS[ym].swap;
+      swap.slots.forEach(function (slot) {
+        if (slot.slot !== request.slot) return;
+        var name = function (options, id) {
+          var o = (options || []).filter(function (x) { return x.id === id; })[0];
+          return o ? o.name : null;
+        };
+        slot.request = Object.assign({}, request, {
+          to_name: name(slot.options, request.to) || '担当なし', oc_to_name: name(slot.oc_options, request.oc_to)
+        });
+      });
+      setTimeout(function () { ok(JSON.parse(JSON.stringify(swap))); }, 600);
+    },
+    cancelSwap: function (ym, token, key) {
+      var swap = window.PREVIEW_PAYLOADS[ym].swap;
+      swap.slots.forEach(function (slot) { if (slot.slot === key) slot.request = null; });
+      setTimeout(function () { ok(JSON.parse(JSON.stringify(swap))); }, 600);
     },
     getPayload: function (token, ym) {
       setTimeout(function () { ok(JSON.parse(JSON.stringify(window.PREVIEW_PAYLOADS[ym]))); }, 400);
@@ -70,7 +92,38 @@ def build_payload(spec, idx_section, previous, editable, months):
         'ask_assign_twice': section['ask_assign_twice'],
         'days': [dict(day, duties=[d for d in day['duties'] if d in section['duties']]) for day in spec['days']],
         'previous': previous,
+        'swap': None,
     }
+
+
+def sample_swap(spec, id_member):
+    """The 変更申請 section for a made-up roster: eight doctors taking turns, on-call where the
+    day/night doctor isn't designated. Mirrors gas/Code.gs::buildSwap_."""
+    l_id = list(range(id_member, id_member + 8))
+    d_member = pd.DataFrame({'id_member': l_id, 'active': True, 'designation': [i % 2 == 0 for i in range(8)],
+                             'name_jpn_full': ['見本 ' + c for c in '太郎 花子 一郎 二郎 三郎 四郎 五郎 六郎'.split()]})
+    designation = dict(zip(l_id, d_member['designation']))
+    l_date_duty = [(day['date'], duty) for day in spec['days'] for duty in day['duties']]
+    main = {dd: l_id[n % 8] for n, dd in enumerate(dd for dd in l_date_duty if not dd[1].startswith('oc'))}
+    rows = [{'date_duty': f'{date}_{duty}',
+             'id_member': main.get((date, duty)) or (None if designation[main[(date, duty[2:])]] else l_id[date % 4 * 2])}
+            for date, duty in l_date_duty]
+    d_availability = pd.DataFrame([[(i + date) % 3 for i in l_id] for date, _ in l_date_duty],
+                                  index=[r['date_duty'] for r in rows], columns=l_id)
+    d_cal = pd.DataFrame({'date': [d['date'] for d in spec['days']], 'title_date': [d['label'] for d in spec['days']]})
+    swap = build_swap_spec(spec['year'], spec['month'], pd.DataFrame(rows), d_member, d_availability, d_cal)
+    names = {m['id_member']: m['name'] for m in swap['members']}
+    slots = []
+    for key, slot in swap['slots'].items():
+        if slot['id_member'] != id_member:
+            continue
+        named = lambda l_option: None if l_option is None else [
+            {'warn': None, **o, 'name': names[o['id']]} for o in l_option]
+        slots.append({'slot': key, 'label': slot['label'], 'main_label': slot.get('main_label'),
+                      'oc_label': slot.get('oc_label'), 'options': named(slot['options']),
+                      'can_clear': slot.get('can_clear', False), 'warn_clear': slot.get('warn_clear'),
+                      'oc_options': named(slot.get('oc_options')), 'request': None})
+    return {'slots': slots, 'applied': []}
 
 
 def sample_previous(payload):
@@ -130,14 +183,16 @@ def main():
     year, month = int(args.ym[:4]), int(args.ym[4:])
     year_prev, month_prev = (year, month - 1) if month > 1 else (year - 1, 12)
     ym, ym_prev = f'{year}{month:02d}', f'{year_prev}{month_prev:02d}'
-    months = [{'ym': ym, 'editable': True}, {'ym': ym_prev, 'editable': False}]
+    months = [{'ym': ym, 'editable': True}, {'ym': ym_prev, 'editable': False, 'swap': True}]
 
     spec = sample_spec(year, month, today)
     payload = build_payload(spec, args.section, None, True, months)
     if args.previous:
         payload['previous'] = sample_previous(payload)
-    payload_prev = build_payload(sample_spec(year_prev, month_prev, today), args.section, None, False, months)
+    spec_prev = sample_spec(year_prev, month_prev, today)
+    payload_prev = build_payload(spec_prev, args.section, None, False, months)
     payload_prev['previous'] = sample_previous(payload_prev)
+    payload_prev['swap'] = sample_swap(spec_prev, id_member=1)
     payloads = {ym: payload, ym_prev: payload_prev}
 
     html = assemble(
