@@ -268,6 +268,9 @@ function loadContext_(token, ym) {
       unavailable: specMember.unavailable || [],
     },
     section: spec.sections[specMember.section],
+    // The doctor's own duties: the section's, plus ECT for its candidates. Months published
+    // before the survey asked about ECT list none on the member.
+    duties: specMember.duties || spec.sections[specMember.section].duties,
   };
 }
 
@@ -276,12 +279,12 @@ function loadContext_(token, ym) {
 function buildPayload_(ctx) {
   const spec = ctx.spec;
   const section = ctx.section;
-  const inSection = {};
-  section.duties.forEach(function (d) { inSection[d] = true; });
+  const asked = {};
+  ctx.duties.forEach(function (d) { asked[d] = true; });
 
   const dutyLabels = {};
   const dutyShort = {};
-  section.duties.forEach(function (d) {
+  ctx.duties.forEach(function (d) {
     dutyLabels[d] = spec.duty_labels[d];
     dutyShort[d] = spec.duty_short[d];
   });
@@ -297,7 +300,7 @@ function buildPayload_(ctx) {
     description: spec.description,
     deadline: spec.deadline,
     name: ctx.member.name,
-    duties: section.duties,
+    duties: ctx.duties,
     duty_labels: dutyLabels,
     duty_short: dutyShort,
     initial_unavailable: ctx.member.unavailable,
@@ -310,7 +313,7 @@ function buildPayload_(ctx) {
         holiday: day.holiday,
         holiday_wday: day.holiday_wday,
         label: day.label,
-        duties: day.duties.filter(function (d) { return inSection[d]; }),
+        duties: day.duties.filter(function (d) { return asked[d]; }),
       };
     }),
     previous: readPrevious_(ctx),
@@ -407,15 +410,15 @@ function isCode_(v) {
 function validateAnswer_(ctx, answer) {
   if (!answer || typeof answer !== 'object') throw userError_('回答の形式が正しくありません。');
   const section = ctx.section;
-  const inSection = {};
-  section.duties.forEach(function (d) { inSection[d] = true; });
+  const asked = {};
+  ctx.duties.forEach(function (d) { asked[d] = true; });
 
   const availIn = answer.availability || {};
   const availability = {};
   const missing = [];
   ctx.spec.days.forEach(function (day) {
     day.duties.forEach(function (duty) {
-      if (!inSection[duty]) return;
+      if (!asked[duty]) return;
       const key = day.date + '_' + duty;
       if (isCode_(availIn[key])) availability[key] = availIn[key];
       else missing.push(day.label + ' ' + ctx.spec.duty_labels[duty]);

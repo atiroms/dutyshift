@@ -258,20 +258,33 @@ def collect_availability(config, year_plan, month_plan, dict_jpnday):
 
     d_availability.columns = [int(col) for col in d_availability.columns]
 
+    # ECT: only its candidates' answers count, and a candidate whose page had no ECT slots (made
+    # one after the survey was published) is unavailable -- said out loud, since they couldn't
+    # have answered.
+    has_ect = 'ect' in d_cal_duty['duty'].tolist()
+    if has_ect:
+        l_date_duty_ect = [date_duty for date_duty in d_availability.index if date_duty.endswith('_ect')]
+        dict_ect = {int(i): name for i, name in d_member.loc[d_member['ect_subleader'] == True, ['id_member', 'name_jpn_full']].to_numpy()}
+        d_availability.loc[l_date_duty_ect, [i for i in d_availability.columns if i not in dict_ect]] = np.nan
+        l_no_ect = [i for i in d_availability.columns if i in dict_ect and d_availability.loc[l_date_duty_ect, i].isna().any()]
+        if l_no_ect:
+            print('[注意] ECT当番の回答がないため、その枠を「不可」として扱う先生:', ', '.join(dict_ect[i] for i in l_no_ect))
+
     # Ratio of available members
     d_availability_ratio = pd.DataFrame(index=d_availability.index, columns=['total','available','ratio'])
     d_availability_ratio['total'] = d_availability.count(axis=1)
     d_availability_ratio['available'] = d_availability.replace(2,1).sum(axis=1)
     d_availability_ratio['ratio'] = d_availability_ratio['available'] / d_availability_ratio['total']
 
-    # Add ECT shifts availability
     d_date_duty = read_csv(services.drive, dp.id_month, 'date_duty.csv')
-    d_cal = read_csv(services.drive, dp.id_month, 'calendar.csv')
     d_availability.fillna(0, inplace=True)
-    l_date_ect = d_cal.loc[d_cal['ect'] == True, 'date'].tolist()
-    d_availability_ect = d_availability.loc[[str(date_ect) + '_am' for date_ect in l_date_ect], :]
-    d_availability_ect.index = ([str(date_ect) + '_ect' for date_ect in l_date_ect])
-    d_availability = pd.concat([d_availability, d_availability_ect], axis=0)
+    if not has_ect:
+        # The survey didn't ask about ECT (Google Form, or a web-app month from before it did):
+        # take the same day's 'am' answer.
+        l_date_ect = d_date_duty.loc[d_date_duty['duty'] == 'ect', 'date'].tolist()
+        d_availability_ect = d_availability.loc[[str(date_ect) + '_am' for date_ect in l_date_ect], :]
+        d_availability_ect.index = ([str(date_ect) + '_ect' for date_ect in l_date_ect])
+        d_availability = pd.concat([d_availability, d_availability_ect], axis=0)
     d_availability = d_availability.loc[d_date_duty['date_duty'], :]
     l_member = [col for col in d_availability.columns.to_list() if col != 'date_duty']
     d_availability = d_availability[l_member]

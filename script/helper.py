@@ -81,11 +81,10 @@ def duty_order(dict_duty_info):
 
 
 def duty_jpn_labels(dict_duty_info, include_ect=False):
-    """duty -> Japanese label. ECT is excluded by default: it has no dedicated availability
-    question on the Google Form -- script/form.py skips generating a question/column for it,
-    inferring its availability from the 'am' question on ECT days instead (see
-    script/collect.py). Pass include_ect=True for contexts that do want it (e.g. labeling a
-    manual-assignment dropdown in script/gui.py)."""
+    """duty -> Japanese label. ECT is excluded by default: the Google Form has no question for it
+    (script/collect.py infers its availability from the 'am' answer instead). Pass
+    include_ect=True for contexts that do want it (the web-app survey, which asks ECT当番's
+    candidates about it, or any place that labels a duty)."""
     return {duty: jpn for duty, jpn in zip(dict_duty_info['duty'], dict_duty_info['duty_jpn'])
             if include_ect or duty != 'ect'}
 

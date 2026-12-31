@@ -178,7 +178,10 @@ both present is an error (trash the unused one). Both readers return the same sh
   the newest answer per doctor. It writes `availability.csv`, `availability_ratio.csv`,
   `availability_duty.csv`, `availability_member.csv`, `info.csv` and `member.csv`. It prints the
   doctors who never answered, free-text requests, and mismatches between a doctor's answer
-  about designation (指定医) and the roster.
+  about designation (指定医) and the roster. ECT answers come from the doctors' own ECT slots; a
+  candidate who had none (added to the roster after publishing) counts as 不可 and is named in the
+  log. A survey that didn't ask about ECT (Google Form, web-app months up to 2027/1) falls back to
+  the same day's 午前日直 answer.
 - `set_survey_open(..., True)`: reopens the survey, e.g. for a late answer. Collect again
   afterwards.
 
@@ -242,7 +245,9 @@ covers this month and next month (`_swap_months`), whichever has a roster.
    can't be selected: no such slot that day, a name not on the roster, or a slot that changed
    hands after the request. 担当なし (a blank name on the Google Form) means "leave the slot empty".
    A swap that makes an on-call doctor necessary (no 指定医 left) or unnecessary is a warning, not
-   a block (`script/swap.py::pairing_warnings`). It is judged again for the ticked rows only, and
+   a block (`script/swap.py::pairing_warnings`). So is one that breaks a rule the optimizer keeps
+   (`overlap_warnings`): duties too close for one doctor (`ll_avoid_adjacent`, across month
+   ends too), or an ECT当番 who isn't a candidate or is on the leader's team. It is judged again for the ticked rows only, and
    listed in the confirmation dialog.
 4. 選択した交代を適用して反映 runs `replace_assignment` per month, refreshes each month's sheet,
    and for months already on the calendar shows the calendar diff for confirmation before
@@ -281,8 +286,9 @@ least-privilege scope list to `get_services`.
 | `script/assign.py` | 608 | The Stage-2 assignment MILP (`build_assign_model`/`optimize_assign`) and `optimize_count_and_assign` (both stages, infeasibility recovery, result export). |
 | `script/helper.py` | 1289 | Shared building blocks: <ul><li>`script/parameter.py` derivers: `duty_order`, `duty_jpn_labels`, `duty_time_table`, `class_duty_names`, `score_class_table`/`derive_score_class_constants`</li><li>`prep_calendar`</li><li>roster: `read_member`, `prep_member2`, `split_lim`, `member_sheet_name`, `ensure_member_sheet`</li><li>`load_drive_config`, `load_email_template`, `read_form_response` (shared Form-response reader)</li><li>`make_solver`, `warn_if_not_proven_optimal`</li><li>Stage 1 `optimize_count`</li><li>result extraction and scoring: `extract_assignment`, `extract_closeduty`, `convert_assignment`, `past_score`, `prep_assign_previous`</li><li>the 割当 grid: `load_assign_view`, `write_manual_assign`</li></ul> |
 | `script/notify.py` | 525 | `create_assignment_sheet`, `draft_dropin_notification`, `preview_calendar`, `update_calendar`, `draft_fixed_notification`, plus calendar helpers (`add_duty`, `delete_duty`, `list_duty`, `compare_event`). |
-| `script/replace.py` | 179 | `read_replacement_requests`, `check_replacement`, `check_pairing`, `replace_assignment`. |
-| `script/swap.py` | 284 | Swap requests from the personal pages: `publish_swap`/`build_swap_spec` (`swap.json`), `read_swap_requests`, `swap_urls`; the shared rules `pairing_warnings` (on-call) and `swap_candidates` (代理候補, also used by the calendar). |
+| `script/replace.py` | 179 | `read_replacement_requests`, `check_replacement`, `check_swap_rules`, `replace_assignment`. |
+| `script/ect_leader.py` | 153 | Who leads ECT each day (`read_ect_leaders`): Wed/Thu from the hand-kept leader sheet, other weekdays from the roster. |
+| `script/swap.py` | 320 | Swap requests from the personal pages: `publish_swap`/`build_swap_spec` (`swap.json`), `read_swap_requests`, `swap_urls`; the shared rules `pairing_warnings` (on-call), `overlap_warnings` (duties too close, ECT当番) and `swap_candidates` (代理候補, also used by the calendar). |
 | `script/drive_io.py` | 756 | The Drive data layer. <ul><li>OAuth: `get_credentials`, `get_services`, scope lists</li><li>folder resolution and caching: `DriveFolderCache`, `check_gdrive_path`, …</li><li>`read_csv`/`write_csv`, `read_member_matrix_csv`, `read_json`/`write_json`</li><li>Sheets: `read_gsheet`, `list_gsheet_tabs`, `copy_gsheet_tab`, `ensure_gsheet_tab`, `next_gsheet_tab_name`</li><li>`get_file_web_link`, `list_month_folders`</li><li>`month_folder_path`, `prep_drive_paths`</li></ul> No pipeline logic. |
 | `script/parameter.py` | 106 | Base data only (see [Data model](#data-model)): <ul><li>`dict_duty_info`, `dict_score_duty`, `dict_title_duty`, `dict_class_duty`, `dict_score_classes`</li><li>survey sections `l_form_section`, `l_title_ask_designation`/`l_title_ask_assign_twice`</li><li>`l_day_ect`, `ll_avoid_adjacent`, `l_title_fulltime`, `str_email_button_html`</li></ul> Google IDs, URLs and email wording live on Drive instead. |
 | `script/check.py` | 24 | Small availability sanity checks. |
@@ -444,7 +450,16 @@ Weekday holidays ignore the schedule. A doctor's starting answer is fixed when �
 
 **Survey sections**: `l_form_section` in `parameter.py` groups titles into sections. Each section
 has its own duty set (from `dict_title_duty`) and may ask 指定医 / 月2回. A doctor whose title no
-section covers is not surveyed.
+section covers is not surveyed. ECT is the exception: it depends on the person, so in the web app
+every `ect_subleader` doctor gets ECT slots on top of their section's (`duties` on each member of
+`webform.json`). The Google Form can't do that and doesn't ask.
+
+**ECT leaders**: Wednesdays and Thursdays come from a Google Sheet kept by others (`config.json`'s
+`id_ect_leader`; tabs `FY<fiscal year>水曜日`/`木曜日`), read afresh by each optimization and swap
+check. A row per date names the leader, whoever follows the last arrow (`→医師58`) winning; or a
+header rule (`基本：1、３週医師11、2、4、５週医師40`, the nth such weekday of the month) applies unless
+a row overrides it. Other weekdays use the roster's `ect_leader`. A leader who can't be told
+(blank successor, unknown name, missing tab) is a warning, and no team is excluded that day.
 
 **Duty types** (`dict_duty_info`): `am`, `pm`, `day`, `ocday`, `night`, `emnight`, `ocnight`,
 `ect`, each with a sort order, a Japanese label, a short label, and start/end times. Night runs
@@ -508,13 +523,16 @@ Decides the actual date-by-date, doctor-by-doctor assignment given Stage 1's tar
 - Per-member per-`class_duty` counts follow the Stage 1 output in the mode `type_limit` selects:
   `hard`, `soft` (penalized) or `ignore`.
 - Students and limited-availability doctors are capped at 1–2 assignments a month.
-- Only `ect_subleader` doctors take ECT. The ECT leader's own team is excluded that day.
+- Only `ect_subleader` doctors take ECT. The team of that day's ECT leader
+  (`script/ect_leader.py`) is excluded, unless the operator pinned the doctor.
 - Closeness: a hard ban on more than one assignment within *N* days for configured duty groups
   (`dict_closeduty`, e.g. day/night `thr_hard=3`, ECT and am/pm `thr_hard=1`), and a soft penalty
   over a wider window (`thr_soft`). This includes the previous month's last assignments
   (`prep_assign_previous`), so it spans month boundaries.
 - Adjacent-duty avoidance pairs (`ll_avoid_adjacent`). For example, the same doctor can't do
-  PM + night on one day, or night followed by next-day ECT/AM.
+  PM + night on one day, ECT + AM on one day, or night followed by next-day ECT/AM. Only pinning
+  two such slots to the *same* doctor lifts this, for that doctor. The closeness rule above is
+  lifted for everybody in any stretch with two or more pinned slots.
 
 **Objective** (minimized):
 `c_assign_suboptimal·v_assign_suboptimal + c_cnt_deviation·v_cnt_deviation + c_cnt_limit·v_cnt_limit + c_closeduty·v_closeduty`.
@@ -584,7 +602,8 @@ dutyshift/
 ├── config/
 │   ├── member                 Google Sheet: member_<yyyymm> tabs + weekly tab
 │   ├── config.json            id_template_form, id_calendar, l_email_extra_fixed,
-│   │                          url_replace_form (optional), url_webapp, url_page
+│   │                          url_replace_form (optional), url_webapp, url_page,
+│   │                          id_ect_leader (the ECT leader sheet)
 │   ├── webform_index.json     web app: {members: [{id_member, token}], months: [{ym, title,
 │   │                          deadline, members, closed_at?, swap?}] (newest first)}
 │   └── solver_presets.json    named 割当 presets
