@@ -8,9 +8,9 @@ from pulp import LpSolutionIntegerFeasible, PULP_CBC_CMD, COIN_CMD
 from script.drive_io import (
     read_csv, write_csv, read_gsheet, read_json, check_form_exists, list_gsheet_tabs,
     copy_gsheet_tab, list_month_folders, month_folder_path, get_services, prep_drive_paths,
-    list_folder_files, find_file_id, read_member_matrix_csv, resolve_folder_id, SCOPE_DRIVE_FORMS, n_retry_api,
+    find_file_id, resolve_folder_id, SCOPE_DRIVE_FORMS, n_retry_api,
 )
-from script.rules import month_rules, parse_range, as_flag, split_date_duty, slot_of
+from script.rules import parse_range, as_flag, split_date_duty, slot_of
 
 
 ###############################################################################
@@ -277,6 +277,8 @@ def complete_member(d_member, rules):
             d[key] = [as_flag(v) for v in d[key]] if key in d.columns else False
         elif kind in ('limit', 'leader', 'team'):
             d[key] = text(key, '-')
+        elif kind in ('number', 'names', 'date'):
+            d[key] = text(key, '')
         elif kind == 'group':
             # An entirely blank column says no more than a missing one
             d[key] = text(key, '-') if key in d.columns and any(cell_text(v) for v in d[key]) else '1'
@@ -351,6 +353,19 @@ def split_lim(d_member, rules):
         dict_soft[key] = [list(soft or (np.nan, np.nan)) for soft, _ in l_cell]
     l_id = d_member['id_member'].tolist()
     return tuple(pd.DataFrame(d, index=l_id, columns=list(rules.classes)) for d in (dict_hard, dict_soft))
+
+
+def answer_caps(rules, d_info, l_member):
+    """{id_member: most duties this month} from the answers to questions that limit it."""
+    dict_cap = {}
+    for key, q in rules.questions.items():
+        if key not in d_info.columns:
+            continue
+        for m, answer in zip(d_info['id_member'], d_info[key]):
+            n = None if pd.isna(answer) else q['max_yes'] if answer in (True, 'True') else q['max_no']
+            if n is not None and m in l_member:
+                dict_cap[int(m)] = min(int(n), dict_cap.get(int(m), int(n)))
+    return dict_cap
 
 
 def score_groups(d_member, rules):
@@ -461,9 +476,25 @@ def write_manual_assign(config, year_plan, month_plan, dict_pin):
     per doctor, and a blank one for every other slot."""
     services = get_services(config, SCOPE_DRIVE_FORMS)
     dp = prep_drive_paths(config, services, year_plan, month_plan, prefix_dir='asgn', make_data_dir=False)
-    l_date_duty = read_csv(services.drive, dp.id_month, 'date_duty.csv')['date_duty'].tolist()
+    _save_manual_assign(services.drive, dp.id_month, dict_pin)
+
+
+def _save_manual_assign(service_drive, id_month, dict_pin):
+    l_date_duty = read_csv(service_drive, id_month, 'date_duty.csv')['date_duty'].tolist()
     l_row = [(date_duty, id_member) for date_duty in l_date_duty for id_member in dict_pin.get(date_duty) or [None]]
-    write_csv(services.drive, dp.id_month, 'assign_manual.csv', pd.DataFrame(l_row, columns=['date_duty', 'id_member']), index=False)
+    write_csv(service_drive, id_month, 'assign_manual.csv', pd.DataFrame(l_row, columns=['date_duty', 'id_member']), index=False)
+
+
+def release_manual_assign(service_drive, id_month, d_roster):
+    """Let go of the doctors fixed by hand who no longer have the slot, after a swap or another change of the
+    roster: the 割当 tab would go on showing them there, and the next run put them back."""
+    if find_file_id(service_drive, id_month, 'assign_manual.csv') is None:
+        return
+    dict_pin, dict_slot = read_manual_assign(service_drive, id_month), roster_by_slot(d_roster)
+    dict_keep = {key: [m for m in l_id if m in dict_slot.get(key, ())] for key, l_id in dict_pin.items()}
+    if dict_keep != dict_pin:
+        _save_manual_assign(service_drive, id_month, dict_keep)
+        print('  割当から外れた固定 {} 件を解除しました。'.format(sum(map(len, dict_pin.values())) - sum(map(len, dict_keep.values()))))
 
 
 ################################################################################
@@ -493,16 +524,17 @@ def roster_by_slot(d_roster):
     return dict_slot
 
 
-def prep_assign_previous(dp, year_plan, month_plan):
+def prep_assign_previous(dp, year_plan, month_plan, quiet=False):
     """Who had which duties at the end of the month before: {(day, duty): {id_member, ...}}, days
     counted back from this month's 1st (0: the last day of the month before). Empty without a
-    roster for that month."""
+    roster for that month (which is said, unless quiet)."""
     year, month = previous_month(year_plan, month_plan)
     if '{}{:02d}'.format(year, month) not in list_month_folders(dp.service_drive, dp.id_root):
         return {}
     id_month = resolve_folder_id(dp.service_drive, month_folder_path(year, month), cache=dp.cache)
     if find_file_id(dp.service_drive, id_month, 'assign_date_duty.csv') is None:
-        print('  前の月（{}年{}月）の割当がないため、月をまたぐ間隔は考慮しません。'.format(year, month))
+        if not quiet:
+            print('  前の月（{}年{}月）の割当がないため、月をまたぐ間隔は考慮しません。'.format(year, month))
         return {}
     n_day, dict_previous = calendar.monthrange(year, month)[1], {}
     for date_duty, l_id in roster_by_slot(read_roster(dp.service_drive, id_month)).items():
@@ -648,71 +680,3 @@ def print_candidates(rules, d_roster, d_slot, d_member, d_availability, d_deviat
         print('  {}。代われる先生:'.format(name))
         say(slot_of(key) for key in d['date_duty'])
     print()
-
-
-################################################################################
-# What the 割当 tab shows
-################################################################################
-def load_assign_view(config, year_plan, month_plan):
-    """Read-only: everything the 割当 tab's roster grid shows, in one call. Returns
-    {'rules': the month's Rules,
-     'slots': [{'date_duty', 'date', 'duty', 'holiday', 'cnt_min', 'cnt_max'}],
-     'members': {id_member: {'name': short, 'full': full name}} (active doctors),
-     'manual': {date_duty: [id_member, ...]} (assign_manual.csv),
-     'availability': {date_duty: {id_member: 0/1/2}} or {} before "Collect",
-     'assign': {date_duty: [(id_member or None, status), ...]} or {} before "Assign",
-     'counts': [{'id_member', 'name', 'cnt', 'duties'}] or [],
-     'warnings': [str] (target deviations, close duties, unfilled slots)}.
-    Raises if date_duty.csv is missing (the survey for this month hasn't been made yet)."""
-    services = get_services(config, SCOPE_DRIVE_FORMS)
-    dp = prep_drive_paths(config, services, year_plan, month_plan, prefix_dir='asgn', make_data_dir=False)
-    rules = month_rules(dp)
-    l_name = {f['name'] for f in list_folder_files(services.drive, dp.id_month)}
-
-    _, d_slot = read_slots(dp, rules)
-    slots = [{'date_duty': r['date_duty'], 'date': int(r['date']), 'duty': r['duty'], 'holiday': bool(r['holiday']),
-              'cnt_min': int(r['cnt_min']), 'cnt_max': int(r['cnt_max'])} for _, r in d_slot.iterrows()]
-    d_member = active_members(read_member(dp.service_drive, dp.service_sheets, dp.id_config, year_plan, month_plan, rules))
-    members = {int(r['id_member']): {'name': r['name_jpn'], 'full': r['name_jpn_full']} for _, r in d_member.iterrows()}
-    manual = read_manual_assign(services.drive, dp.id_month) if 'assign_manual.csv' in l_name else {}
-
-    availability = {}
-    if 'availability.csv' in l_name:
-        d_av = read_member_matrix_csv(services.drive, dp.id_month, 'availability.csv')
-        availability = {dd: {int(i): int(v) for i, v in row.items() if not pd.isna(v)} for dd, row in d_av.iterrows()}
-
-    def label(date_duty):
-        return rules.slot_label(month_plan, date_duty)
-    assign, counts, warnings = {}, [], []
-    if 'assign_date_duty.csv' in l_name:
-        d_roster = read_roster(services.drive, dp.id_month)
-        for _, r in d_roster.iterrows():
-            assign.setdefault(slot_of(r['date_duty']), []).append((None if pd.isna(r['id_member']) else int(r['id_member']), r['status']))
-        l_skipped = [dd for dd, l in assign.items() if any(status == 'skipped' for _, status in l)]
-        if l_skipped:
-            warnings.append('担当者を決められなかった枠: ' + '、'.join(label(dd) for dd in l_skipped))
-        if 'assign_member.csv' in l_name:
-            d_cnt = read_csv(services.drive, dp.id_month, 'assign_member.csv')
-            for _, r in d_cnt.iterrows():
-                if int(r['id_member']) in members:
-                    l_duty = [] if pd.isna(r['duty_all']) else str(r['duty_all']).split(', ')
-                    counts.append({'id_member': int(r['id_member']), 'name': r['name_jpn'],
-                                   'cnt': 0 if pd.isna(r['cnt_all']) else int(r['cnt_all']),
-                                   'duties': '、'.join(label(dd) for dd in sorted(l_duty, key=split_date_duty))})
-        if 'deviation_summary.csv' in l_name:
-            d_dev = read_csv(services.drive, dp.id_month, 'deviation_summary.csv')
-            for _, r in d_dev.iterrows():
-                name = '{} {}'.format(r['name_jpn'], rules.classes.get(r['class_duty'], {}).get('name') or r['class_duty'])
-                hard, exact = int(r['deviation_hard']), int(r['deviation_exact'])
-                if hard > 0:
-                    warnings.append('{}: 上限を {} 回超えています'.format(name, hard))
-                elif hard < 0:
-                    warnings.append('{}: 下限に {} 回足りません'.format(name, -hard))
-                elif exact:
-                    warnings.append('{}: 目標回数より {} 回{}'.format(name, abs(exact), '多い' if exact > 0 else '少ない'))
-        if 'closeduty.csv' in l_name:
-            d_close = read_csv(services.drive, dp.id_month, 'closeduty.csv')
-            for name, d in d_close.groupby('name_jpn', sort=False):
-                warnings.append('{}: 間隔の近い担当 {}'.format(name, '、'.join(label(dd) for dd in d['date_duty'])))
-    return {'rules': rules, 'slots': slots, 'members': members, 'manual': manual, 'availability': availability,
-            'assign': assign, 'counts': counts, 'warnings': warnings}

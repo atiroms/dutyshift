@@ -14,15 +14,15 @@
 # -- so a function passed to it must not print.
 ###############################################################################
 
-import calendar, contextlib, datetime, sys, threading, traceback
+import calendar, contextlib, datetime, os, sys, threading, traceback
 
 import jpholiday
 
-from PyQt5.QtCore import Qt, QEvent, QObject, QThread, QTimer, pyqtSignal
+from PyQt5.QtCore import Qt, QEvent, QObject, QStandardPaths, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import QBrush, QTextCursor
 from PyQt5.QtWidgets import (
-    QAbstractItemView, QAbstractSpinBox, QApplication, QComboBox, QDoubleSpinBox, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
-    QMessageBox, QPushButton, QScrollArea, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QTextEdit, QToolButton, QToolTip,
+    QAbstractItemView, QAbstractSpinBox, QApplication, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
+    QListWidget, QListWidgetItem, QMessageBox, QPushButton, QScrollArea, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QTextEdit, QToolButton, QToolTip,
     QVBoxLayout, QWidget,
 )
 
@@ -179,6 +179,50 @@ def inform(state, title, text):
     box = _message_box(state, title, text)
     theme.set_kind(box.addButton('OK', QMessageBox.AcceptRole), kind='primary')
     box.exec_()
+
+
+def make_dialog(state, title, *items, width=420, height=520):
+    """A dialog with `items` (widgets or layouts) above each other; the last one is its row of buttons."""
+    dialog = QDialog(state.window)
+    dialog.setWindowTitle(title)
+    dialog.resize(width, height)
+    layout = QVBoxLayout(dialog)
+    layout.setContentsMargins(18, 16, 18, 16)
+    layout.setSpacing(12)
+    for item in items:
+        layout.addWidget(item) if isinstance(item, QWidget) else layout.addLayout(item)
+    return dialog
+
+
+def pick(state, title, text, l_label, ok_label):
+    """A dialog to tick any of l_label: the indices of those ticked, or None."""
+    list_item = QListWidget()
+    list_item.setSelectionMode(QAbstractItemView.NoSelection)
+    for label in l_label:
+        item = QListWidgetItem(label, list_item)
+        item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable)
+        item.setCheckState(Qt.Unchecked)
+    button_ok, button_cancel, label_text = make_button(ok_label, 'primary'), QPushButton('キャンセル'), make_label(text)
+    label_text.setWordWrap(True)
+    row = QHBoxLayout()
+    row.addStretch()
+    row.addWidget(button_cancel)
+    row.addWidget(button_ok)
+    dialog = make_dialog(state, title, label_text, list_item, row)
+
+    def ticked():
+        return [i for i in range(list_item.count()) if list_item.item(i).checkState() == Qt.Checked]
+    button_ok.setEnabled(False)
+    list_item.itemChanged.connect(lambda _: button_ok.setEnabled(bool(ticked())))
+    button_ok.clicked.connect(dialog.accept)
+    button_cancel.clicked.connect(dialog.reject)
+    return ticked() if dialog.exec_() == QDialog.Accepted else None
+
+
+def ask_path(state, title, name, name_filter):
+    """Where to save a file called `name`: its path, or '' if the user changes their mind."""
+    folder = QStandardPaths.writableLocation(QStandardPaths.DownloadLocation)
+    return QFileDialog.getSaveFileName(state.window, title, os.path.join(folder, name.replace('/', '・')), name_filter)[0]
 
 
 def make_label(text, kind=None):

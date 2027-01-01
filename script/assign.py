@@ -8,10 +8,12 @@ import calendar, collections, datetime
 import numpy as np, pandas as pd
 from pulp import LpProblem, LpVariable, LpStatus, lpSum, value
 
+from script.conflicts import RosterCheck, doctor_facts, in_period, month_weekends
 from script.count import Slot, Doctors, plan_counts, units
 from script.helper import (
     make_solver, warn_if_not_proven_optimal, SOLVER_TIME_LIMIT, read_member, active_members, split_lim, score_groups,
     past_score, read_slots, parse_slots, read_manual_assign, prep_assign_previous, save_results, print_candidates, load_drive_config,
+    read_roster, roster_by_slot, answer_caps,
 )
 from script.ect_leader import read_leaders, print_leaders
 from script.drive_io import (
@@ -21,6 +23,7 @@ from script.drive_io import (
 from script.progress import mark_progress
 from script.rules import builtin_rules, month_rules, parse_staff, seat_key, split_date_duty
 from script.swap import publish_swap
+from script.versions import Found, roster_figures, save_found, write_note
 
 FILENAME_PARAMS = 'solver_params.json'
 
@@ -35,6 +38,9 @@ PARAMS_DEFAULT = {
     'c_cnt_limit': 1.0,
     'c_closeduty': 0.00001,            # duties close to each other, or an overlap to avoid
     'c_fill': 0.2,                     # a seat left empty that may stay empty ("1-2" doctors)
+    'c_reluctant': 0.001,              # a slot given to a doctor who answered △, できれば避けたい
+    'c_rule': 0.001,                   # one of the rules' "if possible": pairs, mix, weekend, weight_halves
+    'n_candidate': 1,                  # how many different rosters to make, to choose from
     'type_limit': 'soft',              # the roster's limits: 'hard' | 'soft' | 'ignore'
     'time_limit': SOLVER_TIME_LIMIT,
     'l_date_duty_fulltime': [],        # slots needing a doctor of a title marked full-time
@@ -43,6 +49,11 @@ PARAMS_DEFAULT = {
 }
 # A back-up duty fixed by hand on a day that doesn't need it: avoid needing it, above all else
 COST_BACKUP_UNNEEDED = 10
+# Likewise a rule on who is on duty with whom that doctors fixed by hand break: make up for it if possible
+COST_PIN_BREAKS = 10
+HOURS_PER_DUTY = 10   # hours beyond the limit of overtime that weigh as much as one duty beyond a limit
+# Of several rosters to choose from, each differs from the others in this share of its seats at least
+SHARE_DIFFERENT = 0.1
 # On top of c_cnt_deviation, per duty beyond the first a doctor is off target: of rosters missing the
 # targets by as much in total, the one that spreads it over more doctors. Too small to change the total
 COST_FAR_OFF = 0.01
@@ -94,13 +105,15 @@ def month_params(config, year_plan, month_plan, rules):
 ###############################################################################
 # What the month asks for, and who can do it
 ###############################################################################
-def prep_slots(rules, d_slot, d_member, d_availability, dict_pin, params, dict_leader, month):
+def prep_slots(rules, d_slot, d_member, d_availability, dict_pin, params, dict_leader, year, month, facts, dict_keep=None):
     """Every slot the model fills, as script/count.py's Slots, and dict_open: {slot: seats nobody
     can take}, for all of them. Prints what the operator should know.
 
     A doctor can take a slot they answered 可/希望 for, if their title and qualifications allow,
-    unless the day's leader is from their team. A doctor fixed to a slot by hand gets it whatever
-    the rules say."""
+    unless the day's leader is from their team. A doctor fixed to a slot by hand (dict_pin: {slot:
+    [id_member, ...]}) gets it whatever the rules say. dict_keep, likewise: who stays where they are
+    in the present roster, as far as there is room, without a word about it. facts:
+    conflicts.py::doctor_facts."""
     label = lambda key: rules.slot_label(month, key)
     dict_name = dict(zip(d_member['id_member'], d_member['name_jpn']))
     dict_duty = {m['id_member']: set(rules.member_duties(m)) for _, m in d_member.iterrows()}
@@ -125,7 +138,9 @@ def prep_slots(rules, d_slot, d_member, d_availability, dict_pin, params, dict_l
         if cnt_max == 0:
             set_held.discard(key)   # not held, by the 割当 tab's own setting for this month
             continue
-        l_pin = [m for m in dict_pin.get(key, []) if m in dict_name]
+        l_hand = [m for m in dict_pin.get(key, []) if m in dict_name]
+        l_pin = l_hand + [m for m in (dict_keep or {}).get(key, []) if m in dict_name and m not in l_hand][:max(cnt_max - len(l_hand), 0)]
+        day = datetime.date(year, month, int(row['date']))
         team = (dict_leader.get(row['date']) or {}).get('team') if rules.leader and duty == rules.leader['duty'] else None
 
         def problem(m):
@@ -136,11 +151,13 @@ def prep_slots(rules, d_slot, d_member, d_availability, dict_pin, params, dict_l
                 return rules.qualification[rules.duty[duty]['backup_without']]['name'] + 'ではありません'
             if team is not None and dict_team[m] == team:
                 return 'リーダーと同じチームです'
+            if not in_period(facts, m, day):
+                return '在籍している期間の外です'
             return None
         l_can = [m for m in dict_name if d_availability.at[key, m] > 0 and problem(m) is None]
         for m in l_pin:
             reason = problem(m) or (None if d_availability.at[key, m] > 0 else '「不可」または回答なしです')
-            if reason:
+            if reason and m in l_hand:
                 l_override.append('{}：{}（{}）'.format(label(key), dict_name[m], reason))
             if m not in l_can:
                 l_can.append(m)
@@ -268,9 +285,11 @@ def link_slots(rules, l_slot, n_day, month, qualified):
 # What build_assign_model builds the model from. l_link: link_slots. d_target: count.py::plan_counts.
 # fulltime: the doctors of full-time titles; l_fulltime: the slots that need one. dict_cap:
 # {id_member: most duties this month}, from the survey's questions. dict_previous:
-# helper.py::prep_assign_previous. dict_thr: {close rule: {'thr_hard', 'thr_soft'}}
+# helper.py::prep_assign_previous. dict_thr: {close rule: {'thr_hard', 'thr_soft'}}. facts:
+# conflicts.py::doctor_facts. dict_hours: {slot: hours of overtime}. l_weekend: conflicts.py::month_weekends.
+# set_hand: the slots the operator fixed somebody to (pins of the others: kept from the present roster)
 AssignData = collections.namedtuple('AssignData', 'rules l_slot l_link doctors d_target d_availability fulltime l_fulltime '
-                                                  'dict_cap dict_previous dict_thr n_day')
+                                                  'dict_cap dict_previous dict_thr n_day facts dict_hours l_weekend set_hand')
 
 # `cost` is the real objective, its parts (unweighted) in dict_part, held separately from whatever
 # objective is set on `prob`, so that the recovery in solve() can swap objectives on a model
@@ -471,7 +490,12 @@ def build_assign_model(data, params, elastic=False):
     dict_tied = units(list(dict_slot), [(large.key, small.key) for _, large, small in tied_slots(rules, data.l_slot, data.n_day)])
     dict_close, l_close = {}, []
     for key_rule, c in rules.close.items():
-        for thr, hard in ((data.dict_thr[key_rule]['thr_hard'], True), (data.dict_thr[key_rule]['thr_soft'], False)):
+        # Doctors with a distance of their own in the roster go by that one
+        dict_gap = {m: int(thr) for m, thr in data.facts.gap.get(key_rule, {}).items()}
+        l_thr = [(data.dict_thr[key_rule]['thr_hard'], True, [m for m in l_member if m not in dict_gap])] \
+            + [(thr, True, [m for m in l_member if dict_gap.get(m) == thr]) for thr in sorted(set(dict_gap.values()))] \
+            + [(data.dict_thr[key_rule]['thr_soft'], False, l_member)]
+        for thr, hard, l_member_rule in l_thr:
             for date_start in range(2 - thr, data.n_day + 1) if thr > 0 else ():
                 l_day = range(date_start, date_start + thr)
                 l_key = [key for date in l_day for key in (in_model(date, duty) for duty in c['duties']) if key]
@@ -483,11 +507,11 @@ def build_assign_model(data, params, elastic=False):
                 l_pinned = [key for key in l_key if dict_fixed[key]]
                 if len(dict_first) + len(l_previous) <= c['max']:
                     continue
-                if len({dict_tied[key] for key in l_pinned}) > c['max']:
+                if len({dict_tied[key] for key in l_pinned if key in data.set_hand}) > c['max']:
                     if hard:
                         l_lifted += [('この前後では「{}」の間隔の決まりを守りません'.format(c['name']), None, [key]) for key in l_pinned]
                     continue
-                for m in l_member:
+                for m in l_member_rule:
                     l_taken = taken(dict_first.values(), m)
                     l_before = [key for key in l_previous if m in data.dict_previous[key]]
                     n_previous = len({unit_before(*key) for key in l_before})
@@ -506,6 +530,9 @@ def build_assign_model(data, params, elastic=False):
                         dict_close[key_rule, date_start, m] = v_close
                         l_close.append(float(c['weight']) * v_close)
 
+    l_soft, l_broken = _add_company(prob, data, taken, dict_pin)
+    l_over_limit += [(1 / HOURS_PER_DUTY) * v for v in _add_hours(prob, data, taken, dict_pin)]
+
     ###############################################################################
     # What to keep small
     ###############################################################################
@@ -515,11 +542,113 @@ def build_assign_model(data, params, elastic=False):
         'c_cnt_limit': lpSum(l_over_limit),
         'c_closeduty': lpSum(l_close) + lpSum(l_avoided),
         'c_fill': lpSum(s.hi - lpSum(x[s.key, m] for m in s.can) for s in data.l_slot if s.hi > s.lo and not s.backup),
+        'c_reluctant': lpSum(v for (key, m), v in x.items() if 0 < data.d_availability.at[key, m] < 1),
+        'c_rule': lpSum(l_soft),
     }
     cost = lpSum(params[name] * part for name, part in dict_part.items()) \
-        + COST_FAR_OFF * params['c_cnt_deviation'] * lpSum(l_far_off) + COST_BACKUP_UNNEEDED * lpSum(l_excess)
+        + COST_FAR_OFF * params['c_cnt_deviation'] * lpSum(l_far_off) + COST_BACKUP_UNNEEDED * lpSum(l_excess) \
+        + COST_PIN_BREAKS * lpSum(l_broken)
     prob.setObjective(cost)
     return AssignModel(prob, x, dict_part, cost, dict_unfilled, dict_lacking, dict_close, l_lifted)
+
+
+# Every rule below holds as long as nobody is on duty, so that leaving seats empty (the elastic model)
+# always gets around it. Only doctors fixed by hand can break one; that costs COST_PIN_BREAKS instead.
+
+def _add_hours(prob, data, taken, dict_pin):
+    """The limit of overtime per doctor. Returns the hours beyond it, as variables."""
+    l_over = []
+    for m, limit in data.facts.hours.items():
+        l_hour = [(key, data.dict_hours[key]) for s in data.l_slot for key in [s.key] if data.dict_hours[key] and m in s.can]
+        if sum(hours for _, hours in l_hour) <= limit:
+            continue
+        n_hour = lpSum(hours * taken([key], m)[0] for key, hours in l_hour)
+        if data.rules.hours['mode'] == 'forbid':
+            prob += (n_hour <= max(limit, sum(hours for key, hours in l_hour if key in dict_pin[m])))
+        else:
+            v_over = LpVariable('hours_{}'.format(m), 0)
+            prob += (v_over >= n_hour - limit)
+            l_over.append(v_over)
+    return l_over
+
+
+def _add_company(prob, data, taken, dict_pin):
+    """Who is on duty with whom (the rules' pairs and mix), weekends off, and both halves of the month.
+    Returns (what "if possible" rules miss, what rules broken by doctors fixed by hand miss)."""
+    rules, facts, l_soft, l_broken = data.rules, data.facts, [], []
+    dict_slot = {s.key: s for s in data.l_slot}
+
+    def slack(hard, is_broken, weight):
+        """0, or a variable for how far the rule is missed."""
+        if hard and not is_broken:
+            return 0
+        v_miss = LpVariable('miss_{}'.format(len(l_soft) + len(l_broken)), 0)
+        (l_broken if hard else l_soft).append(v_miss if hard else float(weight) * v_miss)
+        return v_miss
+
+    def day_slots(date, l_duty):
+        return [key for key in ('{}_{}'.format(date, duty) for duty in l_duty) if key in dict_slot]
+
+    for key_rule, rule in rules.pairs.items():
+        hard, apart = rule['mode'] in ('forbid', 'same'), rule['mode'] in ('forbid', 'avoid')
+        if rule['scope'] == 'slot':
+            l_place = [[s.key] for s in data.l_slot if s.duty in rule['duties'] and s.hi > 1]
+        else:
+            l_place = [l for l in (day_slots(date, rule['duties']) for date in range(1, data.n_day + 1)) if l]
+        for a, b in facts.pairs[key_rule]:
+            for l_key in l_place:
+                l_a, l_b = taken(l_key, a), taken(l_key, b)
+                n_pin_a, n_pin_b = [sum(key in dict_pin[m] for key in l_key) for m in (a, b)]
+                if apart and l_a and l_b:
+                    v_miss = slack(hard, n_pin_a and n_pin_b, rule['weight'])
+                    for v_a in l_a:
+                        for v_b in l_b:
+                            prob += (v_a + v_b <= 1 + v_miss)
+                elif not apart and (l_a or l_b):
+                    v_miss = slack(hard, n_pin_a != n_pin_b, rule['weight'])
+                    prob += (lpSum(l_a) - lpSum(l_b) <= v_miss)
+                    prob += (lpSum(l_b) - lpSum(l_a) <= v_miss)
+
+    for rule, (set_who, set_by) in zip(rules.data['mix'], facts.who):
+        hard = rule['mode'] == 'forbid'
+        for date in range(1, data.n_day + 1):
+            l_key = day_slots(date, rule['duties'])
+            l_who = [v for m in sorted(set_who) for v in taken(l_key, m)]
+            n_pin = sum(key in dict_pin[m] for m in set_who for key in l_key)
+            if rule['max'] is not None and len(l_who) > rule['max']:
+                prob += (lpSum(l_who) <= rule['max'] + slack(hard, n_pin > rule['max'], rule['weight']))
+            if rule['by'] and l_who:
+                l_key_by = day_slots(date, rule['by_duties'] or rule['duties'])
+                n_by = lpSum(v for m in sorted(set_by) for v in taken(l_key_by, m))
+                is_broken = n_pin and not any(key in dict_pin[m] for m in set_by for key in l_key_by)
+                v_miss = slack(hard, is_broken, rule['weight'])
+                for v_who in l_who:
+                    prob += (v_who <= n_by + v_miss)
+
+    for m, n_free in facts.weekends.items():
+        l_free = []
+        for sat, l_day in data.l_weekend:
+            if any(m in data.dict_previous.get(day, ()) or '{}_{}'.format(*day) in dict_pin[m] for day in l_day):
+                continue
+            l_taken = taken([key for key in ('{}_{}'.format(*day) for day in l_day) if key in dict_slot], m)
+            v_free = 1
+            if l_taken:
+                v_free = LpVariable('free_{}_{}'.format(m, sat + 10), cat='Binary')
+                for v_taken in l_taken:
+                    prob += (v_taken <= 1 - v_free)
+            l_free.append(v_free)
+        n_free = min(int(n_free), len(l_free))
+        if n_free > sum(not isinstance(v, LpVariable) for v in l_free):
+            prob += (lpSum(l_free) + slack(rules.weekend['mode'] == 'forbid', False, 1) >= n_free)
+
+    if rules.general['weight_halves']:
+        for m in data.doctors.l_member:
+            l_half = [taken([s.key for s in data.l_slot if (s.date <= data.n_day // 2) == first], m) for first in (True, False)]
+            if any(l_half):
+                v_miss = slack(False, False, rules.general['weight_halves'])
+                prob += (lpSum(l_half[0]) - lpSum(l_half[1]) <= 1 + v_miss)
+                prob += (lpSum(l_half[1]) - lpSum(l_half[0]) <= 1 + v_miss)
+    return l_soft, l_broken
 
 
 def solve(data, params, solver):
@@ -567,6 +696,19 @@ def solve(data, params, solver):
         return None
     warn_if_not_proven_optimal(model.prob, '割当')
     return model
+
+
+def next_roster(model, data, l_before, solver):
+    """Solve the model once more, for the best roster that differs from all of l_before ({(slot, id_member),
+    ...} each) in SHARE_DIFFERENT of the seats that aren't fixed. False if there is none."""
+    dict_pin = {s.key: s.pins for s in data.l_slot}
+    l_free = [(key, m) for key, m in l_before[-1] if m not in dict_pin[key]]
+    n_different = max(2, int(round(SHARE_DIFFERENT * len(l_free))))
+    if len(l_free) < n_different:
+        return False
+    model.prob.addConstraint(lpSum(model.x[pair] for pair in l_free) <= len(l_free) - n_different)
+    model.prob.solve(solver)
+    return LpStatus[model.prob.status] == 'Optimal'
 
 
 ###############################################################################
@@ -625,22 +767,25 @@ def print_lifted(model, rules, dict_name, year_plan, month_plan):
         print('         {}：{}（{}）'.format(name, '、'.join(dict.fromkeys(l_text)), what))
 
 
-def _answer_caps(rules, d_info, l_member):
-    """{id_member: most duties this month} from the answers to questions that limit it."""
-    dict_cap = {}
-    for key, q in rules.questions.items():
-        if key not in d_info.columns:
-            continue
-        for m, answer in zip(d_info['id_member'], d_info[key]):
-            n = None if pd.isna(answer) else q['max_yes'] if answer in (True, 'True') else q['max_no']
-            if n is not None and m in l_member:
-                dict_cap[int(m)] = min(int(n), dict_cap.get(int(m), int(n)))
-    return dict_cap
+def kept_doctors(rules, d_roster, scope):
+    """What stays of the present roster when only part of it is made anew: {slot: [id_member, ...]}. scope:
+    {'days': [...]}, those days are made anew; {'members': [...]}, those doctors' duties; {}: only the
+    seats nobody has."""
+    set_day, set_member = set(scope.get('days', ())), set(scope.get('members', ()))
+    dict_keep = {}
+    for key, l_id in roster_by_slot(d_roster).items():
+        date, duty = split_date_duty(key)
+        l_stay = [m for m in l_id if m not in set_member] if date not in set_day and duty in rules.duty else []
+        if l_stay:
+            dict_keep[key] = l_stay
+    return dict_keep
 
 
-def optimize_count_and_assign(config, year_plan, month_plan, params):
+def optimize_count_and_assign(config, year_plan, month_plan, params, scope=None):
     """Run both stages and save the roster. params: see PARAMS_DEFAULT and rule_params (missing ones
-    are filled in). True if there is a result."""
+    are filled in). scope: which part of the present roster to make anew (kept_doctors), None for
+    all. Of several rosters (params' n_candidate) the best is saved, and all of them for the operator to
+    choose from (script/versions.py). True if there is a result."""
     services = get_services(config, SCOPE_DRIVE_FORMS)
     dp = prep_drive_paths(config, services, year_plan, month_plan, prefix_dir='asgn')
     rules = month_rules(dp)
@@ -656,6 +801,9 @@ def optimize_count_and_assign(config, year_plan, month_plan, params):
     d_member_all = read_member(services.drive, services.sheets, dp.id_config, year_plan, month_plan, rules)
     d_member = active_members(d_member_all)
     l_member = d_member['id_member'].tolist()
+    facts = doctor_facts(rules, d_member)
+    if facts.unknown:
+        print('  [注意] 名簿の先生の組み合わせに、だれか分からない名前があります: ' + '、'.join(facts.unknown))
     d_lim_hard, d_lim_soft = split_lim(d_member, rules)
     d_score_past = past_score(dp, l_member, rules, year_plan, month_plan)
 
@@ -666,7 +814,7 @@ def optimize_count_and_assign(config, year_plan, month_plan, params):
             print('  [注意] 「人数を変える枠」の次の指定は、どの枠にも当てはまりません: ' + text)
         d_slot.loc[d_slot['date_duty'].isin(l_key), ['cnt_min', 'cnt_max']] = parse_staff(staff) or (0, 0)
     d_availability_all = read_member_matrix_csv(services.drive, dp.id_month, 'availability.csv')
-    l_no_answer = [name for m, name in zip(l_member, d_member['name_jpn']) if m not in d_availability_all.columns]
+    l_no_answer = [m['name_jpn'] for _, m in d_member.iterrows() if m['id_member'] not in d_availability_all.columns and rules.member_duties(m)]
     if l_no_answer:
         print('  [注意] 回答がないため、割り当てない先生: ' + '、'.join(l_no_answer))
     # A slot or doctor with no answer recorded at all is treated as unavailable, the safe direction
@@ -680,8 +828,12 @@ def optimize_count_and_assign(config, year_plan, month_plan, params):
                                    year_plan, month_plan, l_date, d_member)
         print_leaders(dict_leader, rules, year_plan, month_plan)
 
-    l_slot, dict_open, qualified = prep_slots(rules, d_slot, d_member, d_availability, read_manual_assign(services.drive, dp.id_month),
-                                              params, dict_leader, month_plan)
+    dict_hand, dict_keep = read_manual_assign(services.drive, dp.id_month), {}
+    if scope is not None:
+        dict_keep = kept_doctors(rules, read_roster(services.drive, dp.id_month), scope)
+        print('  いまの割当のうち {} 件を、そのまま残します。'.format(sum(map(len, dict_keep.values()))))
+    l_slot, dict_open, qualified = prep_slots(rules, d_slot, d_member, d_availability, dict_hand, params, dict_leader,
+                                              year_plan, month_plan, facts, dict_keep)
     if not l_slot:
         print('  [エラー] 割り当てられる枠がありません。')
         return False
@@ -706,29 +858,56 @@ def optimize_count_and_assign(config, year_plan, month_plan, params):
     if l_unknown:
         print('  [注意] 「常勤の先生を必ず入れる枠」の次の指定は、どの枠にも当てはまりません: ' + '、'.join(l_unknown))
     set_fulltime = {m for m, title in zip(l_member, d_member['title_short']) if rules.title.get(title, {}).get('fulltime')}
-    data = AssignData(rules, l_slot, l_link, doctors, d_target, d_availability, set_fulltime, l_fulltime,
-                      _answer_caps(rules, read_csv(services.drive, dp.id_month, 'info.csv'), l_member),
-                      prep_assign_previous(dp, year_plan, month_plan), params['dict_closeduty_thresholds'], n_day)
+    dict_cap = answer_caps(rules, read_csv(services.drive, dp.id_month, 'info.csv'), l_member)
+    dict_previous = prep_assign_previous(dp, year_plan, month_plan)
+    data = AssignData(rules, l_slot, l_link, doctors, d_target, d_availability, set_fulltime, l_fulltime, dict_cap, dict_previous,
+                      params['dict_closeduty_thresholds'], n_day, facts, rules.slot_hours(d_slot, d_cal) if rules.hours else {},
+                      month_weekends(rules, d_cal) if rules.weekend else [], {key for key, l_id in dict_hand.items() if l_id})
     model = solve(data, params, solver)
     if model is None:
         return False
-    dict_cost = {name: params[name] * (value(part) or 0) for name, part in model.dict_part.items()}
-    print('  完了（評価: 合計 {:.3g} ＝ 「可」への割当 {:.2g} ＋ 目標回数とのずれ {:.3g} ＋ 上限・下限の超過 {:.3g} ＋ 近い担当 {:.2g} ＋ 空けた枠 {:.3g}）'.format(
-        value(model.cost) or 0, *dict_cost.values()))
+    dict_cost_name = {'c_assign_suboptimal': '「可」への割当', 'c_cnt_deviation': '目標回数とのずれ', 'c_cnt_limit': '上限・下限の超過',
+                      'c_closeduty': '近い担当', 'c_fill': '空けた枠', 'c_reluctant': '「できれば避けたい」枠', 'c_rule': '組み合わせなどの「なるべく」'}
+
+    def print_cost(what):
+        dict_cost = {name: params[name] * (value(part) or 0) for name, part in model.dict_part.items()}
+        print('  {}（評価: 合計 {:.3g} ＝ {}）'.format(what, value(model.cost) or 0, ' ＋ '.join(
+            '{} {:.3g}'.format(dict_cost_name[name], cost) for name, cost in dict_cost.items() if cost or name not in ('c_reluctant', 'c_rule'))))
+    print_cost('完了')
     for text, dict_v in (('埋められなかった枠', model.dict_unfilled), ('必要な資格の先生、常勤の先生を入れられなかった枠', model.dict_lacking)):
         l_key = [key for key, v in dict_v.items() if round(value(v) or 0)]
         if l_key:
             print('  [注意] {}: {}'.format(text, '、'.join(rules.slot_label(month_plan, key) for key in l_key)))
     print_lifted(model, rules, dict(zip(l_member, d_member['name_jpn'])), year_plan, month_plan)
 
+    # The best roster and, if asked for, others to choose from
+    check = RosterCheck(rules, year_plan, month_plan, d_cal, d_slot, d_member_all, dict_previous, d_lim_hard, dict_cap, params['dict_closeduty_thresholds'])
+    l_found, l_taken = [], []
+    while True:
+        # id_member is an explicit column (never the CSV's own row index)
+        d_roster = extract_roster(model, rules, d_slot, l_slot, dict_open, year_plan, month_plan, l_member, qualified)
+        l_found.append(Found(d_roster, extract_closeduty(model, rules, params['dict_closeduty_thresholds'], d_roster, d_member),
+                             roster_figures(check, d_roster, d_slot, d_availability, d_target)))
+        l_taken.append({pair for pair, v in model.x.items() if (value(v) or 0) > 0.5})
+        if len(l_found) >= int(params['n_candidate']):
+            break
+        print('  別の案（{} つめ）を探しています...'.format(len(l_found) + 1))
+        if not next_roster(model, data, l_taken, solver):
+            print('  これ以上、別の案はありません。')
+            break
+        print_cost('完了')
+    d_roster, d_closeduty, _ = l_found[0]
+    l_broken = [p for p in check.problems(roster_by_slot(d_roster)) if p.kind in ('company', 'weekend', 'hours')]
+    if l_broken:
+        print('  [注意] 守れなかった決まり:')
+        for p in l_broken:
+            print('         ' + check.describe(p))
+
     ###############################################################################
     # Save
     ###############################################################################
     print('[4/4] 結果を保存しています...')
-    # Everything a run writes lands together here, once both stages have succeeded. id_member is an
-    # explicit column (never the CSV's own row index).
-    d_roster = extract_roster(model, rules, d_slot, l_slot, dict_open, year_plan, month_plan, l_member, qualified)
-    d_closeduty = extract_closeduty(model, rules, params['dict_closeduty_thresholds'], d_roster, d_member)
+    # Everything a run writes lands together here, once both stages have succeeded
     d_group = d_member[['id_member'] + ['grp_' + axis for axis in rules.axes]].rename(columns=lambda c: c[4:] if c.startswith('grp_') else c)
     for id_folder in dp.l_id_write:
         for name, d in [('member', d_member_all), ('score_past', d_score_past), ('lim_hard', d_lim_hard), ('lim_soft', d_lim_soft),
@@ -739,6 +918,8 @@ def optimize_count_and_assign(config, year_plan, month_plan, params):
         write_json(services.drive, id_folder, FILENAME_PARAMS, {**params, 'base': rule_params(rules)})
     d_deviation = save_results(dp, rules, d_roster, d_slot, d_cal, d_member, d_availability_all, d_target, d_lim_hard, d_score_past)
     print_candidates(rules, d_roster, d_slot, d_member, d_availability, d_deviation, d_closeduty, month_plan)
+    save_found(dp, l_found)
+    write_note(dp, '最適化' if scope is None else '一部を作り直し')
     mark_progress(services.drive, dp.id_month, 'assigned')
     publish_swap(services, dp, year_plan, month_plan)  # only if swap requests are already open
     print('完了しました。')

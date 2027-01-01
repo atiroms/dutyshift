@@ -27,10 +27,11 @@
     --sat: #2a72ba;
     --sun: #c8372d;
 
-    /* availability codes: 0 不可 / 1 可 / 2 希望 */
+    /* availability codes: 0 不可 / 1 可 / 2 希望 / 3 できれば避けたい */
     --v0-bg: #7c8492; --v0-fg: #ffffff;
     --v1-bg: var(--tint); --v1-fg: var(--theme-2);
     --v2-bg: var(--theme-2); --v2-fg: #ffffff;
+    --v3-bg: #dfe3e9; --v3-fg: #3f4a5a;
 
     --dock-h: 68px;
   }
@@ -108,13 +109,15 @@
   /* first load of the static page (gas/build_page.py), and a page that can't load at all */
   .boot-msg, .fatal-box { display: none; }
   .booting .boot-msg { display: block; margin: 96px 0 0; text-align: center; color: var(--muted); }
-  .fatal .fatal-box {
+  .fatal .fatal-box:not(.pin-box) {
     display: block; max-width: 480px; margin: 48px auto 0; background: #fff;
     border-radius: 20px; padding: 28px; box-shadow: 0 8px 30px rgba(20, 50, 90, .1);
   }
   .fatal-box h1 { font-size: 18px; margin: 0 0 12px; }
   .fatal-box p { margin: 0; }
-  .booting .page, .booting .dock, .fatal .page, .fatal .dock { display: none; }
+  .locked .pin-box { display: grid; gap: 14px; max-width: 480px; margin: 48px auto 0; background: #fff;
+    border-radius: 20px; padding: 28px; box-shadow: 0 8px 30px rgba(20, 50, 90, .1); }
+  .booting .page, .booting .dock, .fatal .page, .fatal .dock, .locked .page, .locked .dock { display: none; }
 
   /* ------------------------------------------------------------ sheet */
   .sheet {
@@ -151,13 +154,13 @@
   .btn.ghost { background: none; color: var(--muted); }
   .btn:disabled { background: #e4e7ec; color: var(--muted); cursor: default; }
 
-  textarea, .swap-form select, .swap-form input {
+  textarea, .swap-form select, .swap-form input, .pin-box input, .pin-row input {
     display: block; width: 100%; min-width: 0; padding: 11px 12px;
     border: 1px solid transparent; border-radius: 12px; background: var(--bg);
     color: var(--text); font: inherit; font-size: 16px;  /* under 16px, iOS zooms in on focus */
   }
   textarea { resize: vertical; }
-  textarea:focus, .swap-form select:focus, .swap-form input:focus {
+  textarea:focus, .swap-form select:focus, .swap-form input:focus, .pin-box input:focus, .pin-row input:focus {
     outline: none; border-color: var(--theme-1); background: #fff;
   }
   ::placeholder { color: var(--muted); opacity: 1; }
@@ -172,6 +175,7 @@
   .mark.v0 { background: var(--v0-bg); color: var(--v0-fg); font-weight: 600; }
   .mark.v1 { background: var(--v1-bg); color: var(--v1-fg); }
   .mark.v2 { background: var(--v2-bg); color: var(--v2-fg); font-weight: 700; }
+  .mark.v3 { background: var(--v3-bg); color: var(--v3-fg); }
   .mark.unset { box-shadow: inset 0 0 0 2px var(--orange); background: #fff; }
   .mark.flash { animation: flash .9s ease-out; }
   @keyframes flash {
@@ -204,11 +208,14 @@
     width: 100%; height: 30px; padding: 0 8px; cursor: pointer;
     justify-content: space-between; font-size: 13px; white-space: nowrap; overflow: hidden;
   }
+  .chip-blank { height: 30px; }   /* a duty not held that day: as high as a .chip */
   .chip .lb { overflow: hidden; }
   .chip .mk { flex: none; }
   .chip.v0 .mk { font-size: 1.35em; }
   .cal-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 36px; margin-top: 12px; }
   #btn-reset { margin-left: auto; }
+  .ng-limit { margin: 14px 0 0; font-size: 13px; color: var(--muted); }
+  .ng-limit.over { color: var(--sun); font-weight: 600; }
   #summary { display: none; }
   @media (hover: hover) {
     body:not(.readonly) .day-num:hover { background: var(--bg); }
@@ -268,6 +275,11 @@
   .swap-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
   .swap-row > .swap-actions { margin-top: 6px; }
   .swap-note { margin: 0; font-size: 13px; color: var(--muted); }
+  .swap-ask { margin-bottom: 10px; padding: 14px; border-radius: 12px; background: var(--tint); }
+  .swap-ask p { margin: 0; }
+
+  .pin-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+  .pin-row input { flex: 1; min-width: 150px; max-width: 220px; }
 
   /* ------------------------------------------------------------ toast / modal */
   .toast {
@@ -301,6 +313,12 @@
     <h1>当直希望調査</h1>
     <p id="fatal-text"></p>
   </div>
+  <form class="fatal-box pin-box" id="pin-form">
+    <h1>当直希望調査</h1>
+    <p id="pin-text"></p>
+    <input type="password" id="pin-input" inputmode="numeric" maxlength="8" autocomplete="current-password" aria-label="暗証番号">
+    <button type="submit" class="btn primary" id="pin-open">開く</button>
+  </form>
 
   <main class="page">
     <header class="hero">
@@ -326,6 +344,7 @@
 
       <section id="sec-calendar" aria-label="カレンダー">
         <div class="cal" id="calendar"></div>
+        <p class="ng-limit" id="ng-limit" hidden></p>
         <div class="cal-foot">
           <button type="button" class="btn ghost small" id="btn-reset" hidden>元に戻す</button>
           <div class="counts" id="summary"></div>
@@ -334,9 +353,24 @@
 
       <section id="sec-basic" hidden></section>
 
+      <section id="sec-reason" hidden>
+        <h2><label for="ng-reason">「不可」の理由</label></h2>
+        <textarea id="ng-reason" rows="2" maxlength="2000" placeholder="任意（例：14〜16 日は学会）"></textarea>
+      </section>
+
       <section id="sec-request">
         <h2><label for="request">ご意見・ご要望</label></h2>
         <textarea id="request" rows="3" maxlength="2000" placeholder="任意"></textarea>
+      </section>
+
+      <section id="sec-pin" hidden>
+        <h2>暗証番号</h2>
+        <p class="swap-note" id="pin-state"></p>
+        <div class="pin-row">
+          <input type="password" id="pin-new" inputmode="numeric" maxlength="8" autocomplete="new-password" placeholder="4〜8 桁の数字" aria-label="新しい暗証番号">
+          <button type="button" class="btn small" id="btn-pin">設定</button>
+          <button type="button" class="btn small ghost" id="btn-pin-off" hidden>なくす</button>
+        </div>
       </section>
     </div>
   </main>
@@ -650,7 +684,9 @@
       getPayload: function (token, ym) { call({ action: 'payload', t: token, ym: ym }); },
       submitResponse: function (ym, token, answer) { call({ action: 'submit', ym: ym, t: token, answer: answer }); },
       submitSwap: function (ym, token, request) { call({ action: 'swap', ym: ym, t: token, request: request }); },
-      cancelSwap: function (ym, token, slot) { call({ action: 'swap_cancel', ym: ym, t: token, slot: slot }); }
+      cancelSwap: function (ym, token, slot) { call({ action: 'swap_cancel', ym: ym, t: token, slot: slot }); },
+      replySwap: function (ym, token, key, reply) { call({ action: 'swap_reply', ym: ym, t: token, key: key, reply: reply }); },
+      setPin: function (ym, token, pin) { call({ action: 'pin', ym: ym, t: token, pin: pin }); }
     };
     return r;
   }
@@ -663,8 +699,8 @@
 (function () {
   'use strict';
 
-  var MARK = { 0: '×', 1: '○', 2: '◎' };
-  var WORD = { 0: '不可', 1: '可', 2: '希望' };
+  var MARK = { 0: '×', 1: '○', 2: '◎', 3: '△' };
+  var WORD = { 0: '不可', 1: '可', 2: '希望', 3: 'できれば避けたい' };
   var DOW = ['月', '火', '水', '木', '金', '土', '日'];
 
   // The month on screen. Replaced wholesale by init() when switching months.
@@ -672,11 +708,15 @@
   var state = null;    // the doctor's answer being edited
   var initial = {};    // "<date>_<duty>" -> 0/1: the starting value from the registered weekly schedule
   var dayByDate = {};
-  var NEXT = { 1: 0, 0: 2, 2: 1 };  // each tap: ○ -> × -> ◎ -> ○ ...
+  var NEXT = { 1: 0, 0: 2, 2: 1 };  // each tap: ○ -> × -> ◎ -> ○ ..., with △ between ○ and × where it is used
+  var F = {};               // what the department's rules switch on (P.features); nothing from an older gas/Code.gs
+  var pin = null;           // the PIN typed to open the page, sent along with the token
   var sending = false;      // any submission under way
   var swapSending = false;  // ... and it's a swap request
 
-  function isCode(v) { return v === 0 || v === 1 || v === 2; }
+  function isCode(v) { return v === 0 || v === 1 || v === 2 || (v === 3 && !!F.reluctant); }
+  /** What every call identifies the doctor with. */
+  function credential() { return P.token + (pin ? '~' + pin : ''); }
   function $(id) { return document.getElementById(id); }
   function el(tag, cls, text) {
     var node = document.createElement(tag);
@@ -699,6 +739,8 @@
 
   function init(payload) {
     P = payload;
+    F = P.features || {};
+    NEXT = F.reluctant ? { 1: 3, 3: 0, 0: 2, 2: 1 } : { 1: 0, 0: 2, 2: 1 };
     P.questions = questionsOf(P);
     document.title = P.title;
     var prev = P.previous || {};
@@ -728,6 +770,8 @@
     document.body.classList.toggle('readonly', !P.editable);
     $('request').value = prev.request || '';
     $('request').readOnly = !P.editable;
+    $('ng-reason').value = prev.ng_reason || '';
+    $('ng-reason').readOnly = !P.editable;
 
     renderMonths();
     renderHeader();
@@ -735,6 +779,7 @@
     renderSwap();
     renderBasic();
     renderCalendar();
+    renderPin();
   }
 
   function markClass(base, v) {
@@ -752,7 +797,8 @@
         (Number(m.ym.slice(0, 4)) === P.year ? '' : m.ym.slice(0, 4) + '年') + Number(m.ym.slice(4)) + '月');
       btn.type = 'button';
       btn.setAttribute('aria-current', String(m.ym === P.ym));
-      if (m.editable) btn.appendChild(el('span', 'open', '受付中'));
+      if (m.asks) btn.appendChild(el('span', 'open', '承諾の依頼 ' + m.asks + ' 件'));
+      else if (m.editable) btn.appendChild(el('span', 'open', '受付中'));
       else if (m.swap) btn.appendChild(el('span', 'open', '変更申請可'));
       btn.onclick = function () { switchMonth(m.ym); };
       nav.appendChild(btn);
@@ -766,6 +812,7 @@
     google.script.run
       .withSuccessHandler(function (payload) {
         document.body.classList.remove('loading');
+        if (payload.pin_required) { askPin(payload); return; }
         init(payload);
         window.scrollTo(0, 0);
       })
@@ -773,7 +820,7 @@
         document.body.classList.remove('loading');
         toast((err && err.message) || '読み込みに失敗しました。', true);
       })
-      .getPayload(P.token, ym);
+      .getPayload(credential(), ym);
   }
 
   /* ================================================================ header */
@@ -790,6 +837,7 @@
     if (bar) bar.content = getComputedStyle(root).getPropertyValue('--theme-1').trim();
     $('h-deadline').textContent = !P.editable ? '受付終了' : P.deadline ? '締切 ' + P.deadline : '締切 未設定';
     $('sec-request').hidden = !P.editable && !$('request').value;
+    $('sec-reason').hidden = !F.ng_reason || (!P.editable && !$('ng-reason').value);
     document.title = P.title;
     renderStatus();
   }
@@ -832,7 +880,9 @@
 
   // P.swap (gas/Code.gs::buildSwap_): this doctor's own slots, each with who could take it over.
   // Only one slot's form is open at a time.
-  var swapEditing = null;  // {slot, to, oc_to, comment} while a form is open; to: '' | 'none' | '<id>'
+  // {slot, to, oc_to, back, comment} while a form is open; to: '' | 'none' | '<id>'. back: the slot taken in
+  // exchange, or ''
+  var swapEditing = null;
 
   /** The qualification that decides whether the day needs the on-call doctor. */
   function qualOf(slot) { return slot.qual_label || '指定医'; }
@@ -892,6 +942,7 @@
     if (!P.swap) return;
     var list = $('swap-list');
     list.innerHTML = '';
+    (P.swap.asks || []).forEach(function (ask) { list.appendChild(askRow(ask)); });
     if (P.swap.slots.length === 0) list.appendChild(el('p', 'swap-note', 'この月のご担当はありません。'));
     P.swap.slots.forEach(function (slot) {
       var row = el('div', 'swap-row');
@@ -905,12 +956,16 @@
         var r = slot.request;
         head.appendChild(el('span', 'swap-state', '申請中 → ' + r.to_name + (r.to === null ? '' : ' 先生')
           + (r.oc_to_name ? '（' + slot.oc_label + ': ' + r.oc_to_name + ' 先生）' : '')));
+        if (r.back_label) row.appendChild(el('p', 'swap-note', '代わりに引き受ける枠: ' + r.back_label));
+        consentNotes(slot, r).forEach(function (note) { row.appendChild(el('p', note.no ? 'swap-warn' : 'swap-note', note.text)); });
         var warning = swapWarning(slot, r.to);
         if (warning && !r.oc_to_name) row.appendChild(el('p', 'swap-warn', warning.text));
         var actions = el('div', 'swap-actions');
         actions.appendChild(button('ghost', '申請を取り消す', function () { cancelSwapRequest(slot); }));
-        actions.appendChild(button('', '変更する', function () { editSwap(slot, r); }));
+        if (!slot.closed) actions.appendChild(button('', '変更する', function () { editSwap(slot, r); }));
         row.appendChild(actions);
+      } else if (slot.closed) {
+        head.appendChild(el('span', 'swap-note', '申請の締切を過ぎました'));
       } else {
         head.appendChild(button('', '変更を申請', function () { editSwap(slot, null); }));
       }
@@ -919,6 +974,75 @@
     P.swap.applied.forEach(function (a) {
       list.appendChild(el('p', 'swap-note', '反映済み: ' + a.label + ' → ' + a.to_name));
     });
+    if (typeof P.swap.days_before === 'number') {
+      list.appendChild(el('p', 'swap-note', '申請は、担当日の ' + P.swap.days_before + ' 日前までです。'));
+    }
+    if (P.swap.ics && P.swap.slots.some(function (slot) { return slot.time; })) {
+      var actions = el('div', 'swap-actions');
+      actions.appendChild(button('', '自分の担当をカレンダーに取り込む', downloadIcs));
+      list.appendChild(actions);
+    }
+  }
+
+  /** A colleague asks this doctor to take a slot over. */
+  function askRow(ask) {
+    var row = el('div', 'swap-row swap-ask');
+    row.appendChild(el('p', 'swap-slot', ask.from_name + ' 先生からの依頼'));
+    row.appendChild(el('p', null, ask.label + ' を代わってほしい'
+      + (ask.back_label ? '（代わりに ' + ask.back_label + ' を引き受けます）' : '')));
+    if (ask.comment) row.appendChild(el('p', 'swap-note', '「' + ask.comment + '」'));
+    var actions = el('div', 'swap-actions');
+    if (ask.reply !== null) row.appendChild(el('p', 'swap-note', ask.reply ? '承諾しました。確認のうえ反映します。' : '辞退しました。'));
+    if (ask.reply !== false) actions.appendChild(button('ghost', '辞退する', function () { replyAsk(ask, false); }));
+    if (ask.reply !== true) actions.appendChild(button('primary', '承諾する', function () { replyAsk(ask, true); }));
+    row.appendChild(actions);
+    return row;
+  }
+
+  function replyAsk(ask, reply) {
+    if (sending) return;
+    callSwap(reply ? '承諾しました。確認のうえ反映します。' : '辞退しました。', function (run, ym) {
+      run.replySwap(ym, credential(), ask.key, reply);
+    });
+  }
+
+  /** What the doctors a request names have said to it: [{text, no}]. */
+  function consentNotes(slot, request) {
+    var consent = slot.consent || {};
+    return [[consent.to, request.to_name], [consent.oc_to, request.oc_to_name]].filter(function (c) { return c[0]; }).map(function (c) {
+      return c[0] === 'yes' ? { text: c[1] + ' 先生は承諾しています。' }
+        : c[0] === 'no' ? { text: c[1] + ' 先生が辞退しました。別の先生にするか、申請を取り消してください。', no: true }
+          : { text: c[1] + ' 先生の承諾を待っています。先生のページに依頼が出ているので、一声おかけください。' };
+    });
+  }
+
+  /** This doctor's slots as a calendar file. slot.time: [start, end], "32:30" being 8:30 the next morning. */
+  function downloadIcs() {
+    function pad(n) { return (n < 10 ? '0' : '') + n; }
+    function escape(text) { return String(text).replace(/[\\;,]/g, '\\$&').replace(/\n/g, '\\n'); }
+    function stamp(date) { return date.toISOString().replace(/[-:]|\.\d+/g, ''); }
+    function moment(day, time) {   // Japan has no summer time: always 9 hours ahead
+      var part = time.split(':').map(Number);
+      return stamp(new Date(Date.UTC(P.year, P.month - 1, day, part[0] - 9, part[1])));
+    }
+    var lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//dutyshift//JP', 'CALSCALE:GREGORIAN', 'METHOD:PUBLISH'];
+    P.swap.slots.forEach(function (slot) {
+      if (!slot.time) return;
+      var day = Number(slot.slot.split('_')[0]);
+      lines.push('BEGIN:VEVENT', 'UID:' + P.ym + '-' + slot.slot + '@dutyshift', 'DTSTAMP:' + stamp(new Date()),
+        'DTSTART:' + moment(day, slot.time[0]), 'DTEND:' + moment(day, slot.time[1]),
+        'SUMMARY:' + escape(slot.label.replace(/^\S+ /, '')));
+      if (P.swap.location) lines.push('LOCATION:' + escape(P.swap.location));
+      lines.push('END:VEVENT');
+    });
+    lines.push('END:VCALENDAR');
+    var link = el('a');
+    link.href = URL.createObjectURL(new Blob([lines.join('\r\n') + '\r\n'], { type: 'text/calendar;charset=utf-8' }));
+    link.download = 'duty_' + P.year + pad(P.month) + '.ics';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(function () { URL.revokeObjectURL(link.href); }, 10000);
   }
 
   function editSwap(slot, request) {
@@ -926,6 +1050,7 @@
       slot: slot.slot,
       to: !request ? '' : request.to === null ? 'none' : String(request.to),
       oc_to: request && request.oc_to != null ? String(request.oc_to) : '',
+      back: (request && request.back) || '',
       comment: request ? request.comment : '',
     };
     renderSwap();
@@ -939,8 +1064,18 @@
     var form = el('div', 'swap-form');
     var to = doctorSelect(slot, slot.options, '選択してください', swapEditing.to, slot.can_clear);
     to.disabled = swapSending;
-    to.onchange = function () { swapEditing.to = to.value; renderSwap(); };
+    to.onchange = function () { swapEditing.to = to.value; swapEditing.back = ''; renderSwap(); };
     form.appendChild(field('交代後の担当者', to));
+    var theirs = exchangeable(slot);
+    if (theirs.length > 0) {
+      var back = el('select');
+      back.appendChild(new Option('交換しない（代わってもらうだけ）', ''));
+      theirs.forEach(function (x) { back.appendChild(new Option(x.label, x.slot)); });
+      back.value = swapEditing.back;
+      back.disabled = swapSending;
+      back.onchange = function () { swapEditing.back = back.value; };
+      form.appendChild(field('代わりに引き受ける枠', back));
+    }
 
     var warning = swapEditing.to === '' ? null : swapWarning(slot, chosenTo());
     if (warning) {
@@ -967,12 +1102,19 @@
     comment.oninput = function () { swapEditing.comment = comment.value; };
     form.appendChild(field('コメント', comment));
 
-    form.appendChild(el('p', 'swap-note', 'お互いの枠を交換するときは、相手の先生も申請が必要です。'));
+    if (!P.swap.exchange) form.appendChild(el('p', 'swap-note', 'お互いの枠を交換するときは、相手の先生も申請が必要です。'));
     var actions = el('div', 'swap-actions');
     actions.appendChild(button('ghost', 'やめる', function () { swapEditing = null; renderSwap(); }));
     actions.appendChild(button('primary', swapSending ? '送信中…' : '申請する', function () { sendSwap(slot); }));
     form.appendChild(actions);
     return form;
+  }
+
+  /** The slots of the doctor chosen that could be taken in exchange: [{slot, label}]. */
+  function exchangeable(slot) {
+    if (!P.swap.exchange || swapEditing.to === '' || swapEditing.to === 'none') return [];
+    function place(key) { return key.split('_').slice(0, 2).join('_'); }
+    return (P.swap.exchange[swapEditing.to] || []).filter(function (x) { return place(x.slot) !== place(slot.slot); });
   }
 
   function sendSwap(slot) {
@@ -981,9 +1123,10 @@
     var to = chosenTo();
     var warning = swapWarning(slot, to);
     var takesOc = warning && warning.code === 'oc_needed' && slot.oc_options && swapEditing.oc_to !== '';
-    callSwap('申請しました。確認のうえ反映します。', function (run, ym) {
-      run.submitSwap(ym, P.token, {
-        slot: slot.slot, to: to, oc_to: takesOc ? Number(swapEditing.oc_to) : null, comment: swapEditing.comment,
+    callSwap(P.swap.consent && to !== null ? '申請しました。相手の先生のページに、承諾の依頼が出ます。' : '申請しました。確認のうえ反映します。', function (run, ym) {
+      run.submitSwap(ym, credential(), {
+        slot: slot.slot, to: to, oc_to: takesOc ? Number(swapEditing.oc_to) : null, back: swapEditing.back || null,
+        comment: swapEditing.comment,
       });
     });
   }
@@ -992,7 +1135,7 @@
     if (sending) return;
     openModal('申請の取り消し', slot.label + ' の変更申請を取り消します。', '取り消す', function (choice) {
       if (choice !== 'ok') return;
-      callSwap('申請を取り消しました。', function (run, ym) { run.cancelSwap(ym, P.token, slot.slot); });
+      callSwap('申請を取り消しました。', function (run, ym) { run.cancelSwap(ym, credential(), slot.slot); });
     });
   }
 
@@ -1057,8 +1200,34 @@
 
   /* ================================================================ calendar */
 
+  /** The calendar's rows, so that the same duty is at the same height every day: [{<date>: duty}].
+   *  Each duty has a row of its own, left blank on days it isn't held. Only duties that take turns,
+   *  exactly one of them every day of the month (午前日直 on weekdays, 日直 on days off), share one. */
+  function dutyRows() {
+    var duties = [], dates = {};
+    P.days.forEach(function (day) {
+      day.duties.forEach(function (duty) {
+        if (!dates[duty]) { dates[duty] = []; duties.push(duty); }
+        dates[duty].push(day.date);
+      });
+    });
+    // The first day may lack some duties, so the order comes from the doctor's own list
+    duties.sort(function (a, b) { return P.duties.indexOf(a) - P.duties.indexOf(b); });
+    var rows = [];
+    duties.forEach(function (duty) {
+      var row = rows.filter(function (r) {
+        return Object.keys(r).length + dates[duty].length === P.days.length
+          && dates[duty].every(function (date) { return !r[date]; });
+      })[0];
+      if (!row) { row = {}; rows.push(row); }
+      dates[duty].forEach(function (date) { row[date] = duty; });
+    });
+    return rows;
+  }
+
   function renderCalendar() {
     var cal = $('calendar');
+    var rows = dutyRows();
     cal.innerHTML = '';
     DOW.forEach(function (name, wday) { cal.appendChild(el('div', 'dow w' + wday, name)); });
     if (P.days.length > 0) {
@@ -1077,7 +1246,9 @@
       num.onclick = function () { paintDay(day); };
       cell.appendChild(num);
 
-      day.duties.forEach(function (duty) {
+      rows.forEach(function (row) {
+        var duty = row[day.date];
+        if (!duty) { cell.appendChild(el('div', 'chip-blank')); return; }
         var key = day.date + '_' + duty;
         var v = state.avail[key];
         var chip = el('button', markClass('chip', v));
@@ -1114,14 +1285,14 @@
   /** How many slots carry each mark. In the bottom bar while the month is
    *  open, under the calendar once it's closed (style.html shows one or the other). */
   function renderSummary() {
-    var count = { 0: 0, 1: 0, 2: 0 };
+    var count = { 0: 0, 1: 0, 2: 0, 3: 0 };
     Object.keys(state.avail).forEach(function (key) {
       if (isCode(state.avail[key])) count[state.avail[key]]++;
     });
     ['summary', 'dock-counts'].forEach(function (id) {
       var box = $(id);
       box.innerHTML = '';
-      [2, 1, 0].forEach(function (v) {
+      (F.reluctant ? [2, 1, 3, 0] : [2, 1, 0]).forEach(function (v) {
         var item = el('span', 'count');
         item.title = WORD[v];
         item.setAttribute('role', 'img');
@@ -1132,6 +1303,22 @@
       });
     });
     $('btn-reset').hidden = !P.editable || changedKeys().length === 0;
+    var limit = $('ng-limit');
+    limit.hidden = !P.editable || typeof F.max_ng_days !== 'number';
+    if (!limit.hidden) {
+      limit.textContent = '「不可」にした日 ' + ngDays() + ' / ' + F.max_ng_days + ' 日まで'
+        + ((P.initial_unavailable || []).length > 0 ? '（初めから不可の枠は数えません）' : '');
+      limit.classList.toggle('over', ngDays() > F.max_ng_days);
+    }
+  }
+
+  /** Days with a slot made 不可 that wasn't from the start. */
+  function ngDays() {
+    var days = {};
+    Object.keys(state.avail).forEach(function (key) {
+      if (state.avail[key] === 0 && initial[key] !== 0) days[key.split('_')[0]] = true;
+    });
+    return Object.keys(days).length;
   }
 
   /* ================================================================ reset */
@@ -1235,6 +1422,7 @@
       designation: state.answers.designation,
       assign_twice: state.answers.assign_twice,
       request: $('request').value,
+      ng_reason: $('ng-reason').value,
     };
   }
 
@@ -1251,6 +1439,10 @@
       chips.forEach(function (c) { if (c) { c.classList.remove('flash'); void c.offsetWidth; c.classList.add('flash'); } });
       if (chips[0]) chips[0].scrollIntoView({ behavior: 'smooth', block: 'center' });
       return '未入力の枠が ' + missing.length + ' 件あります（点線の枠）';
+    }
+    if (typeof F.max_ng_days === 'number' && ngDays() > F.max_ng_days) {
+      $('ng-limit').scrollIntoView({ behavior: 'smooth', block: 'center' });
+      return '「不可」にできるのは ' + F.max_ng_days + ' 日までです（いま ' + ngDays() + ' 日）';
     }
     return null;
   }
@@ -1281,14 +1473,82 @@
         renderSubmit();
         toast((err && err.message) || '送信に失敗しました。通信環境をご確認ください。', true);
       })
-      .submitResponse(ym, P.token, answer);
+      .submitResponse(ym, credential(), answer);
+  }
+
+  /* ================================================================ PIN */
+
+  function renderPin() {
+    $('sec-pin').hidden = !F.pin && !F.has_pin;
+    $('pin-state').textContent = F.has_pin ? 'このページは、暗証番号で開くようになっています。' : 'URL を知っている人がこのページを開けないように、暗証番号を付けられます。';
+    $('btn-pin').textContent = F.has_pin ? '変更' : '設定';
+    $('btn-pin').hidden = !F.pin;
+    $('btn-pin-off').hidden = !F.has_pin;
+    $('pin-new').hidden = !F.pin;
+    $('pin-new').value = '';
+  }
+
+  function savePin(value) {
+    if (sending) return;
+    if (value !== '' && !/^[0-9]{4,8}$/.test(value)) { toast('暗証番号は、4〜8 桁の数字にしてください', true); return; }
+    sending = true;
+    renderSubmit();
+    google.script.run
+      .withSuccessHandler(function (res) {
+        sending = false;
+        pin = value || null;
+        F.has_pin = res.has_pin;
+        renderSubmit();
+        renderPin();
+        toast(value ? '暗証番号を設定しました。次に開くときから必要です。' : '暗証番号をなくしました。');
+      })
+      .withFailureHandler(function (err) {
+        sending = false;
+        renderSubmit();
+        toast((err && err.message) || '送信に失敗しました。通信環境をご確認ください。', true);
+      })
+      .setPin(P.ym, credential(), value);
+  }
+
+  /** The page is locked: ask for the PIN, then load again. */
+  function askPin(locked) {
+    document.body.classList.remove('booting');
+    document.body.classList.add('locked');
+    $('pin-text').textContent = pin === null ? '暗証番号を入力してください。' : locked.message;
+    $('pin-input').value = '';
+    $('pin-input').focus();
+    $('pin-form').onsubmit = function (e) {
+      e.preventDefault();
+      pin = $('pin-input').value.trim();
+      if (!/^[0-9]{4,8}$/.test(pin)) { $('pin-text').textContent = '4〜8 桁の数字を入力してください。'; return; }
+      $('pin-open').disabled = true;
+      google.script.run
+        .withSuccessHandler(function (payload) {
+          $('pin-open').disabled = false;
+          if (payload.pin_required) { askPin(payload); return; }
+          document.body.classList.remove('locked');
+          show(payload);
+        })
+        .withFailureHandler(function (err) {
+          $('pin-open').disabled = false;
+          $('pin-text').textContent = (err && err.message) || '読み込みに失敗しました。時間をおいて再度お試しください。';
+        })
+        .getPayload(locked.token + '~' + pin, new URLSearchParams(window.location.search).get('ym') || '');
+    };
   }
 
   /* ================================================================ start */
 
   bindPainting($('calendar'));
   $('request').addEventListener('input', function () { if (P.editable) markDirty(); });
+  $('ng-reason').addEventListener('input', function () { if (P.editable) markDirty(); });
   $('btn-reset').onclick = onReset;
+  $('btn-pin').onclick = function () { savePin($('pin-new').value.trim() || ' '); };
+  $('btn-pin-off').onclick = function () {
+    openModal('暗証番号をなくす', 'URL を知っていれば、だれでもこのページを開けるようになります。', 'なくす', function (choice) {
+      if (choice === 'ok') savePin('');
+    });
+  };
   $('btn-submit').onclick = onSubmit;
   window.addEventListener('beforeunload', function (e) {
     if (state && (state.dirty || swapEditing)) { e.preventDefault(); e.returnValue = ''; }
@@ -1298,7 +1558,7 @@
   // (gas/build_page.py), it is fetched for the doctor's token in the page's own URL.
   function boot() {
     var embedded = $('payload').textContent.trim();
-    if (embedded) { init(JSON.parse(embedded)); return; }
+    if (embedded) { show(JSON.parse(embedded)); return; }
     var params = new URLSearchParams(window.location.search);
     var token = params.get('t');
     if (!token) { fatal('URL が正しくありません。お送りしたメールのリンクから開いてください。'); return; }
@@ -1306,14 +1566,20 @@
     google.script.run
       .withSuccessHandler(function (payload) {
         document.body.classList.remove('booting');
-        init(payload);
-        // Links in the roster emails (script/swap.py::swap_urls) end in #swap.
-        if (window.location.hash === '#swap' && P.swap) $('swap').scrollIntoView();
+        show(payload);
       })
       .withFailureHandler(function (err) {
         fatal((err && err.message) || '読み込みに失敗しました。時間をおいて再度お試しください。');
       })
       .getPayload(token, params.get('ym') || '');
+  }
+
+  /** The page as it is first shown. */
+  function show(payload) {
+    if (payload.pin_required) { askPin(payload); return; }
+    init(payload);
+    // Old roster emails link to #swap.
+    if (window.location.hash === '#swap' && P.swap) $('swap').scrollIntoView();
   }
 
   function fatal(message) {

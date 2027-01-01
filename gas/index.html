@@ -11,6 +11,12 @@
     <h1>当直希望調査</h1>
     <p id="fatal-text"></p>
   </div>
+  <form class="fatal-box pin-box" id="pin-form">
+    <h1>当直希望調査</h1>
+    <p id="pin-text"></p>
+    <input type="password" id="pin-input" inputmode="numeric" maxlength="8" autocomplete="current-password" aria-label="暗証番号">
+    <button type="submit" class="btn primary" id="pin-open">開く</button>
+  </form>
 
   <main class="page">
     <header class="hero">
@@ -36,6 +42,7 @@
 
       <section id="sec-calendar" aria-label="カレンダー">
         <div class="cal" id="calendar"></div>
+        <p class="ng-limit" id="ng-limit" hidden></p>
         <div class="cal-foot">
           <button type="button" class="btn ghost small" id="btn-reset" hidden>元に戻す</button>
           <div class="counts" id="summary"></div>
@@ -44,9 +51,24 @@
 
       <section id="sec-basic" hidden></section>
 
+      <section id="sec-reason" hidden>
+        <h2><label for="ng-reason">「不可」の理由</label></h2>
+        <textarea id="ng-reason" rows="2" maxlength="2000" placeholder="任意（例：14〜16 日は学会）"></textarea>
+      </section>
+
       <section id="sec-request">
         <h2><label for="request">ご意見・ご要望</label></h2>
         <textarea id="request" rows="3" maxlength="2000" placeholder="任意"></textarea>
+      </section>
+
+      <section id="sec-pin" hidden>
+        <h2>暗証番号</h2>
+        <p class="swap-note" id="pin-state"></p>
+        <div class="pin-row">
+          <input type="password" id="pin-new" inputmode="numeric" maxlength="8" autocomplete="new-password" placeholder="4〜8 桁の数字" aria-label="新しい暗証番号">
+          <button type="button" class="btn small" id="btn-pin">設定</button>
+          <button type="button" class="btn small ghost" id="btn-pin-off" hidden>なくす</button>
+        </div>
       </section>
     </div>
   </main>

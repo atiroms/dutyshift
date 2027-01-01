@@ -109,7 +109,7 @@ goes through these stages. The GUI's progress panel tracks them: done, to do now
 | 調査公開 | 調査 | The survey is published, the month's rules are fixed, and the announcement is drafted. | `webform.json` or Google Form `form_<yyyymm>` |
 | 回答受付 | 回答状況 | Doctors answer, the operator watches progress and drafts reminders. | survey open/closed state |
 | 取り込み | 回答状況 | The survey is closed and its answers collected. | `availability.csv` |
-| 割当 | 割当 | The optimizer is run (repeatedly, with pins and tuning). | `assign_date_duty.csv`, `progress.json: assigned` |
+| 割当 | 割当 | The optimizer is run (repeatedly, with pins and tuning), and single slots are changed. | `assign_date_duty.csv`, `progress.json: assigned` |
 | 確認依頼 | 通知・公開 | The sheet is created and the provisional-roster email drafted. | `progress.json: sheet`, `dropin` |
 | カレンダー | 通知・公開 | The roster is published to the calendar (使いません in a department without one). | `progress.json: calendar` |
 | 確定通知 | 通知・公開 | The final-roster email is drafted. | `progress.json: fixed` |
@@ -134,15 +134,18 @@ a title or a qualification by name.
 
 | Section | Decides |
 |---|---|
-| `general` | Title and place of the roster, name of the survey, contact, text at the top of a Google Form; days off every week and every year; when scores start adding up; whether duties at the same time are ruled out for one doctor; how much a doctor's own target counts. |
-| `duties` | The slots (枠): name, hours (also into the next day, or starting after midnight), **how many doctors on each weekday, on weekday holidays, and on days picked by hand** (`"1"`, `"2"`, `"1-2"`: the second one if possible, `"0-1"`: if possible, blank: not held), weeks of the month, duties it stands in for, **qualifications every doctor in it needs** (`require`) or **some of them** (`need`), being needed only when nobody in other duties has a qualification (`backup_for`/`backup_without`, e.g. on-call for a doctor who isn't a 指定医), which part of the weekly schedule rules it out. |
+| `general` | Title and place of the roster, name of the survey, contact, text at the top of a Google Form; days off every week and every year; when scores start adding up; whether duties at the same time are ruled out for one doctor; how much a doctor's own target counts, and an even spread over the month's halves; whether the roster has the days doctors start and leave; which features the doctors' page has (△, a cap on 不可 and a reason for it, a PIN; for swaps: consent, exchanges, a deadline, the order of colleagues, a calendar file). |
+| `duties` | The slots (枠): name, hours (also into the next day, or starting after midnight), **how many doctors on each weekday, on weekday holidays, and on days picked by hand** (`"1"`, `"2"`, `"1-2"`: the second one if possible, `"0-1"`: if possible, blank: not held), weeks of the month, duties it stands in for, **qualifications every doctor in it needs** (`require`) or **some of them** (`need`), being needed only when nobody in other duties has a qualification (`backup_for`/`backup_without`, e.g. on-call for a doctor who isn't a 指定医), which part of the weekly schedule rules it out; how many hours of overtime and what allowance it counts as, and its code in the time sheet. |
 | `qualifications` | Each is a TRUE/FALSE column of the roster. |
 | `questions` | Yes/no questions of the survey; an answer may limit how many duties the doctor gets that month. |
 | `titles` | Which duties each title takes, under which section of the survey, with which questions, and whether it counts as full-time. |
 | `classes` | Groups of duties to count, each a limit column of the roster (`"3"`, `"1-3"`, `"2(1-3)"`), e.g. nights on weekdays. `target`: whether the optimizer shares them out evenly (`even`), aims at the lower limit (`low`), or just keeps to the limits (`range`). |
 | `axes` | Scores to keep even: how much each duty counts (also by kind of day), how much an uneven month or total matters. Each has a `grp_<key>` column of the roster saying who is compared with whom. |
 | `overlap` | Duties one doctor can't have together, on one day or the next (`forbid`), better not (`avoid`), must (`same`), or may though they overlap in time (`allow`). |
-| `close` | At most so many of some duties within so many days: always (`forbid_days`), and if possible (`avoid_days`). |
+| `close` | At most so many of some duties within so many days: always (`forbid_days`), and if possible (`avoid_days`). With `by_member`, the roster's `gap_<key>` column can give a doctor another number of days. |
+| `pairs` | Doctors not to be in one slot, or on duty on one day (`forbid`, `avoid`), or to be there together (`prefer`, `same`). Who: names written in a column of the roster. |
+| `mix` | Who is on duty on one day: at most so many of some doctors (by title or qualification), and only with one of certain others there. |
+| `hours`, `weekend` | A limit on a month's expected overtime; a number of weekends without duty. Each doctor can have another value in a column of the roster. |
 | `leader` | Keep the team of the day's leader out of one duty (by default ECT当番), and where the leader is written down. |
 | `weekly_slots`, `sheet` | The parts of a day in the `weekly` tab; the roster sheet's columns. |
 
@@ -180,13 +183,19 @@ they meant; the docstring of `script/rules.py`; a check in `validate` if it can 
 in `script/gui_rules.py`; if it refers to duties, qualifications or questions, an entry in
 `_reference_lists`, so that renaming or deleting those keeps up. And of course the code that goes by
 it, in the optimizer usually in three places: the model (`assign.py`), the plan of counts
-(`count.py`), and the warnings about swaps (`swap.py`).
+(`count.py`), and `conflicts.py::RosterCheck`, from which the warnings, the lists of who could take a
+slot and the swap checks come.
+
+Every choice added in January 2027 (`pairs`, `mix`, `hours`, `weekend`, `by_member`, `weight_halves`,
+`use_period`, and the features of the doctors' page) is off by default, so a department that doesn't touch
+them gets the very same model, and roster, as before.
 
 ### What can't be set
 
 - Rosters for anything but a calendar month.
-- Hours worked: neither totals nor limits.
-- Rules about particular pairs of doctors. (Pinning covers single days.)
+- Hours really worked. Overtime is an estimate from the hours each duty counts as.
+- Shift rosters that include ordinary working days (two or three shifts).
+- Several departments in one window, accounts and roles: one Google account, one folder, one department.
 - The wording of emails, in the GUI: it is in `template/*.json` on Drive.
 
 ## The desktop app
@@ -262,8 +271,10 @@ rebuilt, and a closed month is reopened.
 holds: `webform.json` means the web app, the `form_<yyyymm>` Google Form means form mode, and
 both present is an error (trash the unused one). Both readers return the same shape. Actions:
 - `survey_status` (read-only, loads when the tab is shown): one row per surveyed doctor with
-  answered yes/no, submitted at, ◎ count, × count and comment, plus the open/closed state and
-  the deadline.
+  answered yes/no, submitted at, ◎ count, △ count (if the survey has it), × count and comment, plus the
+  open/closed state and the deadline. Clicking a doctor opens a menu: open their page (e.g. to enter an
+  answer for them), copy its URL or a message with it to paste into a chat, and take off a forgotten PIN
+  (`webform.py::reset_pin`).
 - `draft_reminder`: drafts a reminder to doctors who haven't answered (template `reminder`). In
   web-app mode that is one personal draft each with their URL; in form mode, one Bcc'd draft.
 - `collect_availability`: **closes the survey first**, so what is collected is final, then reads
@@ -279,14 +290,27 @@ both present is an error (trash the unused one). Both readers return the same sh
   afterwards.
 
 **割当** (`build_assign_panel` → `script/assign.py::optimize_count_and_assign`).
-- 割当を読み込む loads `script/helper.py::load_assign_view`: a dates × duties grid with a chip for
+- 割当を読み込む loads `script/assign_view.py::load_assign_view`: a dates × duties grid with a chip for
   every doctor of a slot, coloured and marked by that doctor's own answer for it
-  (◎/○/×, as on their page; orange outline for a pin, red 未定 for seats left open, dashed for empty ones), a per-doctor
-  count table, and warnings from `deviation_summary.csv`/`closeduty.csv`, in Japanese.
+  (◎/○/△/×, as on their page; orange outline for a pin, red 未定 for seats left open, dashed for empty ones), a per-doctor
+  count table (with expected overtime, where the rules limit it), and warnings in Japanese: seats nobody
+  was found for and why (how many doctors answered 不可, are too close to another duty, …), missed targets
+  (`deviation_summary.csv`), and every rule the roster as it is now breaks (`RosterCheck.problems`).
 - **Pinning**: clicking a cell opens a menu of doctors grouped by their answer for that slot:
-  ◎ 希望, ○ 可, and a submenu of × 不可・回答なし. Choosing one pins them, as many as the slot takes
+  ◎ 希望, ○ 可, △ できれば避けたい, and a submenu of × 不可・回答なし. In each group those who would break the
+  fewest rules come first, then those with the fewest duties; what they would break stands next to the
+  name (！: a rule that is to be kept), in full in the tooltip (`RosterCheck.who_could`). Choosing one pins them, as many as the slot takes
   doctors; 固定を外す and 固定をすべて外す undo pins. Pins are staged in memory and written to
-  `assign_manual.csv` (`write_manual_assign`) only when the optimizer runs.
+  `assign_manual.csv` (`write_manual_assign`) only when the roster is changed. A pin whose doctor has lost the
+  slot since (a swap, an earlier version restored) is let go (`release_manual_assign`).
+- **Several rosters to choose from**: with 作る案の数 (`n_candidate`) above 1, the optimizer also looks for
+  rosters that differ from the best one. They are listed with figures to compare (`versions.py::roster_figures`);
+  clicking one shows it in the grid, この案を使う makes it the month's (`use_candidate`).
+- **一部だけ直す** changes part of the roster and leaves the rest: put in the pinned doctors only
+  (`versions.py::change_seats`, no optimizer), or let the optimizer fill the open seats, or make chosen days or
+  chosen doctors' duties anew (`optimize_count_and_assign(..., scope)`).
+- **変更履歴** lists the month's snapshots that hold a roster, what made each and what it changed
+  (`list_versions`), and can make one of them the roster again (`restore_version`).
 - **詳細設定** (collapsed, `_OptimizerSettings`) holds the optimizer's settings: the weight of each
   score, this month's and added up, and the days of each rule on distance (both start from the
   rules); the objective's weights; `type_limit` (soft/hard/ignore); the time limit; and single
@@ -324,6 +348,9 @@ both present is an error (trash the unused one). Both readers return the same sh
 4. 確定通知 (`draft_fixed_notification`): the final-roster email, drafted the same way,
    Bcc'd also to `config.json`'s `l_email_extra_fixed`. Template `fixed`.
 
+Below them, **印刷・共有** (`script/export.py`) makes something to pass on, without sending it: a PDF on one A4 page, a
+CSV, and a picture or plain text on the clipboard.
+
 **交代** (`build_replace_panel` → `script/replace.py`). This tab ignores the month selector. It
 covers this month and next month (`_swap_months`), whichever has a roster.
 1. 交代申請を確認 first brings `swap.json` up to date for months whose roster already went out, then
@@ -339,17 +366,26 @@ covers this month and next month (`_swap_months`), whichever has a roster.
    Swaps that break a rule get a warning, not a block: what they do to the qualifications a slot or
    its on-call duty needs (`script/swap.py::pairing_warnings`), and the other rules the optimizer
    keeps (`overlap_warnings`: duties that overlap or must go to one doctor, across month ends too,
-   who may take a duty, the leader's team). It is judged again for the ticked rows only, and
-   listed in the confirmation dialog.
+   who may take a duty, the leader's team; `company_warnings`: who is on duty with whom, overtime, weekends
+   off, who still works here). It is judged again for the ticked rows only, and
+   listed in the confirmation dialog. Where the rules ask for consent, the note says whether the other
+   doctor agreed, and rows without it start unticked. An exchange of two slots is two rows (`pair`) that are
+   ticked and applied together, or not at all.
 4. 選択した交代を適用して反映 runs `replace_assignment` per month, refreshes each month's sheet,
    and for months already on the calendar shows the calendar diff for confirmation before
    publishing.
+
+**集計** (`build_stats_panel` → `script/stats.py`). Counts over any number of months (up to 24; at first from
+where the scores start adding up to the target month): each doctor's duties in all, per month on the roster, on weekdays and
+holidays, and by duty, with a bar in each cell to compare them, plus overtime and allowances where
+the rules give any. Every month is counted by its own rules. 集計を CSV に保存 writes the table, 勤怠表を CSV に保存 the target
+month by doctor and day with the duties' codes, to copy into an attendance system. Nothing here changes anything on Drive.
 
 **設定** (`script/gui_rules.py::build_rules_panel`). Edits the rules in place, as a copy in memory
 (`_Editor`) until 保存.
 - 標準 / N月だけ: whose rules. Saving the standard ones while the target month is already published
   asks whether that month should use them too.
-- Pages: 基本, 枠, 資格・職名・質問, 兼務・間隔, 回数・公平さ, 勤務表・週間予定. Lists of items are
+- Pages: 基本, 枠, 資格・職名・質問, 兼務・間隔, 回数・公平さ, 先生のページ, 勤務表・週間予定. Lists of items are
   editable tables (`ItemTable`: a cell is text, a number, or a menu of things to tick); the chosen duty's
   details are a form below the table. Each column is a small `Field` (how to show it, how to take what
   was typed, or what to open instead). Keys change everywhere they are referred to (`rename_key`).
@@ -386,25 +422,30 @@ least-privilege scope list to `get_services`.
 
 | Module | Lines | Role |
 |---|---|---|
-| `script/rules.py` | 753 | A department's [rules](#a-departments-rules): the document, its checks, the `Rules` class, and where a month's are kept. |
-| `script/gui.py` | 1508 | The window and its stage tabs. It wires widgets to the functions below and holds no pipeline logic. |
-| `script/gui_rules.py` | 1133 | The 設定 tab. |
-| `script/gui_base.py` | 381 | What the tabs are built from: threads, dialogs, panels, tables, small widgets. |
-| `script/theme.py` | 416 | The app's look: style sheet, palette, painted widgets, and the month's colours and pictures read from `gas/`. |
+| `script/rules.py` | 896 | A department's [rules](#a-departments-rules): the document, its checks, the `Rules` class, and where a month's are kept. |
+| `script/gui.py` | 1941 | The window and its stage tabs. It wires widgets to the functions below and holds no pipeline logic. |
+| `script/gui_rules.py` | 1222 | The 設定 tab. |
+| `script/gui_base.py` | 425 | What the tabs are built from: threads, dialogs, panels, tables, small widgets. |
+| `script/theme.py` | 436 | The app's look: style sheet, palette, painted widgets, and the month's colours and pictures read from `gas/`. |
 | `script/progress.py` | 196 | `month_status` (the progress panel's data, read-only) and the per-month `progress.json` record (`mark_progress`, best-effort). |
 | `script/first_setup.py` | 198 | `setup_status`, `create_setup_files`, `save_drive_config`: what a new department needs on Drive. |
 | `script/roster.py` | 147 | `prepare_roster`: create and check the month's roster tab; `add_missing_columns`. |
-| `script/form.py` | 301 | `prepare_form`: calendar and duty slots, then the web-app or Google-Form survey, then the announcement draft. |
-| `script/webform.py` | 400 | The web app's Python side: `read_weekly_schedule`, `build_webform_spec`, `update_webform_index`, `set_webform_closed`, `publish_webform`, `survey_base_url`/`member_url`, `draft_personal_emails`, `read_webform_responses`, `read_webform_tokens`. |
-| `script/collect.py` | 325 | `survey_status`, `draft_reminder`, `collect_availability`, `set_survey_open`, and the Google-Form response parser `_parse_form_responses`. |
+| `script/form.py` | 302 | `prepare_form`: calendar and duty slots, then the web-app or Google-Form survey, then the announcement draft. |
+| `script/webform.py` | 425 | The web app's Python side: `read_weekly_schedule`, `build_webform_spec`, `update_webform_index`, `set_webform_closed`, `publish_webform`, `survey_base_url`/`member_url`, `draft_personal_emails`, `read_webform_responses`, `read_webform_tokens`. |
+| `script/collect.py` | 336 | `survey_status`, `draft_reminder`, `collect_availability`, `set_survey_open`, and the Google-Form response parser `_parse_form_responses`. |
 | `script/count.py` | 551 | [Stage 1](#stage-1--how-many-each-scriptcountpy): how many duties each doctor gets (`plan_counts`). |
-| `script/assign.py` | 745 | [Stage 2](#stage-2--who-takes-which-slot-scriptassignpy): who can take what (`prep_slots`), the model (`build_assign_model`), solving and recovery (`solve`), the run as a whole (`optimize_count_and_assign`), and its settings (`month_params`). |
-| `script/helper.py` | 718 | Shared building blocks: <ul><li>`make_solver`, `warn_if_not_proven_optimal`</li><li>the roster: `read_member_tab`, `complete_member`, `read_member`, `ensure_member_sheet`, `parse_limit`/`split_lim`, `score_groups`</li><li>`load_drive_config`, `load_email_template`, `read_form_response` (shared Form-response reader)</li><li>the month: `prep_calendar`, `read_slots`, `parse_slots` (slots typed by hand)</li><li>pins: `read_manual_assign`, `write_manual_assign`</li><li>earlier months: `prep_assign_previous`, `past_score`</li><li>results: `assignment_table`, `save_results`, `print_candidates`, and the 割当 grid's data, `load_assign_view`</li></ul> |
+| `script/assign.py` | 926 | [Stage 2](#stage-2--who-takes-which-slot-scriptassignpy): who can take what (`prep_slots`), the model (`build_assign_model`), solving and recovery (`solve`), the run as a whole (`optimize_count_and_assign`), and its settings (`month_params`). `scope`/`kept_doctors`: making only part of the roster anew; `next_roster`: others to choose from. |
+| `script/conflicts.py` | 410 | What a roster breaks of the rules, whoever made it. `RosterCheck`: `problems` (all of a roster), `who_could` (who could take a slot, and what each would break), `why_nobody`. `doctor_facts`: what the roster of doctors says for the rules on single doctors. |
+| `script/versions.py` | 226 | The month's other rosters: those to choose from (`save_found`, `read_candidates`, `use_candidate`) and earlier ones (`list_versions`, `restore_version`); `change_seats`. |
+| `script/assign_view.py` | 123 | What the 割当 tab shows: `load_assign_view`, `rule_warnings`, `unfilled_warnings`, `roster_counts`. |
+| `script/stats.py` | 98 | The 集計 tab: `count_month`, `period_table`, `attendance_table`, `save_table` (CSV). |
+| `script/export.py` | 96 | The roster as a PDF, a picture or text: `read_month_table`, `save_month_pdf`, `month_image`, `month_text`. |
+| `script/helper.py` | 682 | Shared building blocks: <ul><li>`make_solver`, `warn_if_not_proven_optimal`</li><li>the roster: `read_member_tab`, `complete_member`, `read_member`, `ensure_member_sheet`, `parse_limit`/`split_lim`, `score_groups`</li><li>`load_drive_config`, `load_email_template`, `read_form_response` (shared Form-response reader)</li><li>the month: `prep_calendar`, `read_slots`, `parse_slots` (slots typed by hand)</li><li>pins: `read_manual_assign`, `write_manual_assign`, `release_manual_assign`</li><li>earlier months: `prep_assign_previous`, `past_score`</li><li>results: `assignment_table`, `save_results`, `print_candidates`</li></ul> |
 | `script/notify.py` | 442 | `create_assignment_sheet`, `draft_dropin_notification`, `preview_calendar`, `update_calendar`, `draft_fixed_notification`, plus calendar helpers (`list_duty`, `compare_event`, `event_body`). |
-| `script/replace.py` | 226 | `read_replacement_requests`, `check_replacement`, `check_swap_rules`, `replace_assignment`. |
-| `script/swap.py` | 363 | Swap requests from the personal pages: `publish_swap`/`build_swap_spec` (`swap.json`), `read_swap_requests`; the shared rules `pairing_warnings`, `overlap_warnings` and `swap_candidates` (代理候補, also used by the calendar). |
+| `script/replace.py` | 258 | `read_replacement_requests`, `check_replacement`, `check_swap_rules`, `replace_assignment`, and `rewrite_roster`, through which every change of a roster other than the optimizer's goes. |
+| `script/swap.py` | 387 | Swap requests from the personal pages: `publish_swap`/`build_swap_spec` (`swap.json`), `read_swap_requests`; the shared rules `pairing_warnings`, `overlap_warnings`, `company_warnings` and `swap_candidates` (代理候補, also used by the calendar). |
 | `script/ect_leader.py` | 172 | The rules' `leader`: who leads each day (`read_leaders`), from the roster or an external hand-kept sheet. |
-| `script/drive_io.py` | 806 | The Drive data layer. <ul><li>OAuth: `get_credentials`, `get_services`, scope lists</li><li>folder resolution and caching: `DriveFolderCache`, `check_gdrive_path`, …</li><li>`read_csv`/`write_csv`, `read_member_matrix_csv`, `read_json`/`write_json`</li><li>Sheets: `read_gsheet`, `list_gsheet_tabs`, `copy_gsheet_tab`, `ensure_gsheet_tab`, `append_gsheet_columns`, `next_gsheet_tab_name`</li><li>`get_file_web_link`, `list_month_folders`</li><li>`month_folder_path`, `prep_drive_paths`</li></ul> No pipeline logic. |
+| `script/drive_io.py` | 819 | The Drive data layer. <ul><li>OAuth: `get_credentials`, `get_services`, scope lists</li><li>folder resolution and caching: `DriveFolderCache`, `check_gdrive_path`, …</li><li>`read_csv`/`write_csv`, `read_member_matrix_csv`, `read_json`/`write_json`</li><li>Sheets: `read_gsheet`, `list_gsheet_tabs`, `copy_gsheet_tab`, `ensure_gsheet_tab`, `append_gsheet_columns`, `next_gsheet_tab_name`</li><li>`get_file_web_link`, `list_month_folders`</li><li>`month_folder_path`, `prep_drive_paths`</li></ul> No pipeline logic. |
 | `script/parameter.py` | 23 | Constants that are the same for every department: weekday names, the emails' button, the calendar's retries. |
 | `script/check.py` | 22 | `availability_duty.csv`/`availability_member.csv`, for people to look things up in. |
 
@@ -421,7 +462,7 @@ operator's PyQt5 app (script/webform.py, collect.py, swap.py) ──────
 ```
 
 Apps Script and Python never call each other. They only share Drive files: `webform_index.json`,
-`webform.json`, `webform_response/`, `swap.json` and `swap_request/` (see [Data storage](#data-storage)).
+`webform.json`, `webform_response/`, `swap.json`, `swap_request/`, `swap_consent.json` and `webform_pin.json` (see [Data storage](#data-storage)).
 Each department deploys a script and publishes a page of its own.
 
 **Why the static page.** The web app can serve the page itself (`doGet`, `<url_webapp>?t=…`).
@@ -449,14 +490,18 @@ are each updated at their own time, so any may be older than the others. Every c
   `ask_assign_twice`, `designation`, `assign_twice`) next to `questions` and `answers`.
 - A month published before the questions were part of the rules only says which of those two it
   asks; `Code.gs::questions_` fills in the rest.
+- What the rules can switch on (△, the cap on 不可, the PIN, consent, …) is in `options` of `webform.json` and
+  `swap.json`. `Code.gs` passes on to the page what it knows itself, as `features` and fields of `swap`, and the page offers
+  nothing else. With an older script such a feature simply doesn't appear.
 - A `Code.gs` from before January 2027 knows only those two questions: it neither shows nor saves
   others. So deploy the new one before publishing a month with questions of its own.
 
 ### `gas/Code.gs`
 
 - `doPost(e)` is the JSON API. The body is `{action: 'payload', t, ym?}`,
-  `{action: 'submit', t, ym, answer}`, `{action: 'swap', t, ym, request}` or
-  `{action: 'swap_cancel', t, ym, slot}`. The reply is always HTTP 200 with
+  `{action: 'submit', t, ym, answer}`, `{action: 'swap', t, ym, request}`,
+  `{action: 'swap_cancel', t, ym, slot}`, `{action: 'swap_reply', t, ym, key, reply}` or
+  `{action: 'pin', t, ym, pin}`. `t` is the token, or `token~PIN` on a page locked with a PIN. The reply is always HTTP 200 with
   `{ok: true, result}` or `{ok: false, error}`, where `error` is a message meant for the
   doctor.
 - `doGet(e)` serves the page with the payload embedded (an HtmlService template). It's kept for
@@ -470,12 +515,17 @@ are each updated at their own time, so any may be older than the others. Every c
   own slots (below).
 - `submitResponse(ym, token, answer)` takes the script lock and accepts only the open month. It
   re-validates everything (`validateAnswer_`; the page is not trusted):
-  - every slot of the doctor's duties must have 0/1/2;
+  - every slot of the doctor's duties must have 0/1/2, or 3 (△) where the month allows it;
+  - no more days made 不可 than `max_ng_days`, not counting those the weekly schedule rules out;
   - every question of their section must be answered yes or no;
   - the free-text request is capped at 2000 characters.
 
   It then writes `webform_response/<id_member>.json` (latest) and a timestamped copy in
   `webform_response/history/`.
+- **PIN** (`setPin`, `checkPin_`): a doctor may lock their page with 4–8 digits. `config/webform_pin.json` holds a
+  salted HMAC per doctor. Without the right one, `getPayload` returns only `{pin_required, token,
+  message}`, and every other action fails. Five wrong tries lock the page for 15 minutes (script cache). The roster maker takes off
+  a forgotten one in the 回答状況 tab.
 - `isOpen_`: a month is editable only if it is the newest in the index and has no `closed_at`.
 - Errors: a "user error" message is passed to the doctor; anything else is logged and replaced by
   a generic message.
@@ -500,13 +550,15 @@ doesn't know which way it was loaded.
 - A calendar of the slots they may take. Each slot starts at ○ (可) or × (不可, ruled out by
   their registered weekly schedule), or at their previous answer.
 - Their section's yes/no questions, if any, then a comments box.
-- A bottom bar with the count of ◎/○/× slots and 提出する. The button
+- Where the rules have them: how many days are made 不可 of how many allowed, a field for the reason, and a section to
+  set a PIN.
+- A bottom bar with the count of ◎/○/△/× slots and 提出する. The button
   reads 提出済み and rests until something changes.
 
 The page deliberately has no how-to texts.
 
 **Editing:**
-- Tapping a slot cycles ○ → × → ◎ → ○.
+- Tapping a slot cycles ○ → × → ◎ → ○ (with △: ○ → △ → × → ◎ → ○).
 - Tapping a date steps the whole day: every slot takes the first slot's next value.
 - A mouse drag paints the value the first touched slot turns into.
 - 元に戻す, shown once something differs, resets to the starting values.
@@ -525,7 +577,14 @@ of that month, independently of whether the survey itself is closed.
 - It lists the doctor's **own** slots. For each they pick who takes over. Every active doctor can be
   picked, since doctors may have agreed between themselves; the calendar's 代理候補 are grouped first.
   A back-up (on-call) slot can also be given up (担当なし). To trade slots, each doctor requests their
-  own.
+  own, unless the rules allow exchanges: then one request names the slot to take in return.
+- The rules can also: order the colleagues by what they would break (`swap_sort`), close requests some days
+  before the duty (`swap_days_before`), and offer the doctor's own duties as an `.ics` file (`page_ics`, made in the
+  browser).
+- **Consent** (`swap_consent`): the request also goes to `swap_consent.json`, one entry per seat (and `<seat>#oc` for an
+  on-call doctor named along with it). The colleague sees it on their own page, whose month switcher says 承諾の依頼 N 件, and
+  answers with `replySwap`. Changing or cancelling the request withdraws it. The answer is a note for the operator, not a
+  condition; nobody is notified.
 - Where a qualification matters for the slot, picking somebody says what that does: a slot left
   without a qualified doctor it needs, or a back-up doctor becoming necessary or unnecessary. If one
   is needed and that slot is empty, the doctor can name who takes it.
@@ -561,7 +620,9 @@ The schedule data is confidential (not to be shared outside the department), whi
 nothing but tokens and the operator's Drive ever holds it.
 What a valid token shows about colleagues is limited to choices for the doctor's own slots: the
 active doctors' names, who is a 代理候補 (as on the shared calendar), and what choosing them does to
-the qualifications the slot needs (which implies who has them).
+the qualifications the slot needs (which implies who has them). Two settings add to that: with exchanges,
+which slots each colleague has that the doctor could take (the shared calendar shows the same), and with consent, a
+colleague's request to this doctor. Ordering by broken rules gives only an order, not the reasons.
 
 ## Data model
 
@@ -580,7 +641,9 @@ what `Rules.member_columns()` says:
   - `"-"` or blank: unconstrained
 - one `grp_<axis>` column per score: doctors with the same number are compared with each other, `-`
   or blank with nobody. A missing or entirely blank column: everybody with everybody;
-- the leader's team and weekday columns, if the rules have a leader.
+- the leader's team and weekday columns, if the rules have a leader;
+- what the rules on single doctors use: names of other doctors (`pairs`), numbers (`gap_<close rule>`, the limit of hours,
+  weekends off), dates (`date_from`, `date_to`). Blank: the rules' own value.
 
 A column the rules use but the tab lacks means: nobody has the qualification, no limit.
 
@@ -613,7 +676,8 @@ successor, unknown name, missing tab) is a warning, and no team is excluded that
 key of web-app answers. Where a slot takes several doctors, a finished roster has one row, a *seat*,
 per doctor: `"14_night"`, `"14_night_2"`, …. `slot_of`, `seat_key` and `split_date_duty` convert.
 
-**Availability codes**: 0 = 不可 (×), 1 = 可 (○), 2 = 希望 (◎); NaN = no answer.
+**Availability codes**: 0 = 不可 (×), 1 = 可 (○), 2 = 希望 (◎); NaN = no answer. できれば避けたい (△) is 3 in the page's
+answers, where codes only name a choice, and 0.5 in `availability.csv`, where they are in order.
 
 **Calendar / holidays**: `l_holiday` (day-of-month ints, as picked in the 調査 tab) plus the rules'
 days off every week and every year make the calendar (`Rules.calendar_table`). How many doctors a duty
@@ -692,6 +756,9 @@ One binary variable per slot and doctor who can take it (`build_assign_model`).
 - **Distance** (`close`): at most `max` within `forbid_days` days; over the wider `avoid_days`, each
   one beyond costs `c_closeduty`. Slots one doctor takes together count once.
 
+- **Company** (`pairs`, `mix`), **hours** and **weekends off**: constraints for `forbid`/`same`, costs (`c_rule`, for hours
+  `c_cnt_limit`) for the rest. `weight_halves` costs for each doctor with two or more duties more in one half of the month.
+
 Overlap and distance look back into the previous month's roster (`prep_assign_previous`).
 
 **Pins** (`assign_manual.csv`) win over every rule: the variable is fixed to 1 and whatever stands in
@@ -710,7 +777,13 @@ open, a doctor no longer on the roster) are named too.
 - duties beyond the limits (`c_cnt_limit`, 1.0): a stated limit matters more than the target;
 - duties close together, and overlaps to avoid (`c_closeduty`, 0.00001, times the rule's weight);
 - seats that may stay empty and do (`c_fill`, 0.2);
-- back-up duties pinned on days that don't need them (`COST_BACKUP_UNNEEDED`, 10).
+- back-up duties pinned on days that don't need them (`COST_BACKUP_UNNEEDED`, 10);
+- slots given to a doctor who answered △ (`c_reluctant`, 0.001), and the "if possible" rules on company, weekends and halves
+  (`c_rule`, 0.001).
+
+**Part of a roster** (`scope`): the seats to keep are fixed like pins, but are not reported as such. **Several rosters**
+(`n_candidate`): after the best one, `next_roster` solves again with every roster found so far ruled out together with
+those close to it, so that each differs from the others in a fair share of its seats.
 
 **Recovery from rules that can't all be kept** (`solve`):
 
@@ -796,6 +869,7 @@ dutyshift/                         or config.local.json's root_folder
 │   │                          id_ect_leader (the leaders' sheet)
 │   ├── webform_index.json     web app: {members: [{id_member, token}], months: [{ym, title,
 │   │                          deadline, members, closed_at?, swap?}] (newest first)}
+│   ├── webform_pin.json       web app: salted hashes of the PINs (written by the script)
 │   └── solver_presets.json    named 割当 presets
 ├── template/
 │   └── announce.json, reminder.json, dropin.json, fixed.json
@@ -808,11 +882,13 @@ dutyshift/                         or config.local.json's root_folder
         ├── webform_response/     web app: <id_member>.json (latest) + history/
         ├── swap.json             web app: seats, holders, who can take over (after the roster is out)
         ├── swap_request/         web app: <id_member>.json (latest) + history/
+        ├── swap_consent.json     web app: who was asked to take over what, and their answers (written by the script)
         ├── webform_links.csv     web app: every doctor's URL (operator-side)
         ├── form_<yyyymm>         Google Form (form mode only)
         ├── deadline.json         {str_deadline}
         ├── progress.json         {events: {assigned, replaced, sheet, dropin, calendar, fixed: UTC time}}
         ├── solver_params.json    the 割当 settings of the last successful run, and what the rules said then (base)
+        ├── candidates.json       the rosters to choose from, if the last run made several
         ├── assignment_<yyyymm>   Google Sheet: ver.<yyyymmdd> roster tabs + score tab
         ├── *.csv                 the pipeline's live data (below)
         └── <prefix>_<timestamp>/ snapshot of one run: form_, clct_, asgn_, rplc_
@@ -828,7 +904,8 @@ Rules for this layout:
   month-folder path, and `prep_drive_paths` resolves or creates it. Don't hand-build paths.
   `list_month_folders` walks the year/month hierarchy (skipping `replacement`) for cumulative
   scoring and month-boundary continuity.
-- The timestamped snapshot folders are the system's only audit trail.
+- The timestamped snapshot folders are the system's only audit trail. Those of 割当 and 交代 hold a whole roster and a
+  `note.json` saying what made it; 変更履歴 in the 割当 tab lists them.
 
 **Local per-machine config**: `config.local.json` (gitignored; template
 `config.local.example.json`) holds `credentials_path`/`token_path`, and optionally `root_folder`, for
@@ -895,6 +972,12 @@ These are observations from reading the code, offered as a starting point for di
   against stand-ins for Google, compared with the old code for the default department, and tried with
   the other templates and random rules. It has not been through a real month yet. Watch the first
   real run of each step, above all the first calendar publish and the first optimization.
+- **The features of 2027-01-02 are newer still**: pairs, mix, hours, weekends off, several rosters, partial
+  re-runs, versions, △, PIN, consent, exchanges, 集計, 印刷・共有. They were tried against stand-ins for Google and, for the page, in
+  Chrome with `Code.gs` itself behind it, old and new versions mixed. The deployed script has none of them until the new
+  `Code.gs` is pasted in.
+- **The limit on hours, if only "if possible"**, adds up everybody's hours beyond it: it doesn't care
+  whether one doctor has 20 too many or two have 10.
 - **Never run on Windows.** Nothing known stands in the way (dates, fonts and paths are taken care
   of), but nobody has tried. The app launcher is Mac-only.
 - **Google Form mode is the lesser one.** Its doctors have no personal page, so no swap requests, and

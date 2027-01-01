@@ -696,6 +696,19 @@ def list_folder_files(service_drive, id_folder):
             return l_file
 
 
+def list_child_folders(service_drive, id_folder):
+    """Every non-trashed folder directly inside id_folder, as [{'id', 'name'}, ...] (all pages)."""
+    l_folder, page_token = [], None
+    while True:
+        resp = service_drive.files().list(
+            q=f"'{id_folder}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false",
+            fields='nextPageToken, files(id, name)', pageSize=1000, pageToken=page_token).execute(num_retries=n_retry_api)
+        l_folder.extend(resp.get('files', []))
+        page_token = resp.get('nextPageToken')
+        if not page_token:
+            return l_folder
+
+
 def read_json_by_id(service_drive, id_file):
     return json.loads(_download_bytes(service_drive, id_file).read().decode('utf-8'))
 

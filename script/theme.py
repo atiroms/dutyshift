@@ -27,6 +27,7 @@ BG, TEXT, MUTED, LINE, FIELD = '#eff0f3', '#1b2738', '#5a6778', '#e3e8ef', '#f4f
 ORANGE, SAT, SUN = '#f2994a', '#2a72ba', '#c8372d'
 WARN, ERROR = '#a85400', '#b42318'      # text on white
 UNAVAILABLE = '#7c8492'                 # × 不可, as on the page
+RELUCTANT = '#dfe3e9'                   # △ できれば避けたい, likewise
 
 
 ###############################################################################
@@ -173,6 +174,7 @@ QCheckBox::indicator:checked, QTableView::indicator:checked { background: $main;
 /* tables and lists */
 QTableView { background: white; border: 0; gridline-color: transparent; outline: 0; }
 QTableView::item { border-bottom: 1px solid $line; padding: 5px 8px; }
+QTableView::item:selected { background: $tint; color: $main; }
 QTableView[kind="roster"]::item { border: 0; padding: 0; }
 QTableView[kind="edit"]::item { padding: 0 6px; }
 QTableView[kind="edit"]::item:selected { background: $tint; color: $text; }
@@ -183,6 +185,7 @@ QHeaderView::section:horizontal { color: $muted; border-bottom: 1px solid $line;
 QTableView[kind="roster"] QHeaderView::section:horizontal { border: 0; padding: 5px 0; }
 QListWidget { background: $field; border: 0; border-radius: 12px; padding: 6px; outline: 0; }
 QListWidget::item { color: $text; padding: 4px 6px; }
+QListWidget::item:selected { background: $tint; color: $main; border-radius: 6px; }
 QListWidget[kind="nav"] { background: transparent; padding: 0; }
 QListWidget[kind="nav"]::item { color: $muted; padding: 9px 12px; border-radius: 9px; }
 QListWidget[kind="nav"]::item:hover { background: $field; }
@@ -369,11 +372,11 @@ class StageButton(QAbstractButton):
 class SlotDelegate(QStyledItemDelegate):
     """Draws the 割当 grid's slots like the page's calendar: for each doctor a chip in the colour of
     their own answer for that slot, with its mark; an orange outline when pinned. The cell's ROLE data
-    is a list of {'text', 'answer': 2/1/0/None, 'state': 'assigned' | 'empty' | 'skipped', 'pinned':
+    is a list of {'text', 'answer': 2/1/0.5/0/None, 'state': 'assigned' | 'empty' | 'skipped', 'pinned':
     bool}, or None where the day has no such slot."""
     ROLE = Qt.UserRole + 1
     HEIGHT = 30   # px per chip
-    MARK = {2: '◎', 1: '○', 0: '×'}
+    MARK = {2: '◎', 1: '○', 0.5: '△', 0: '×'}
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -389,7 +392,7 @@ class SlotDelegate(QStyledItemDelegate):
 
     def _paint_chip(self, painter, rect, chip):
         _, main, tint = month_theme(self.month)
-        ground, text = {2: (main, '#ffffff'), 1: (tint, main), 0: (UNAVAILABLE, '#ffffff')}.get(chip['answer'], ('#eceef2', TEXT))
+        ground, text = {2: (main, '#ffffff'), 1: (tint, main), 0.5: (RELUCTANT, TEXT), 0: (UNAVAILABLE, '#ffffff')}.get(chip['answer'], ('#eceef2', TEXT))
         if chip['state'] == 'skipped':
             ground, text = '#fdeaea', ERROR
         if chip['state'] == 'empty':
@@ -414,3 +417,20 @@ class SlotDelegate(QStyledItemDelegate):
                          QFontMetricsF(font).elidedText(chip['text'], Qt.ElideRight, width))
         if mark:
             painter.drawText(inner, Qt.AlignVCenter | Qt.AlignRight, mark)
+
+
+class BarDelegate(QStyledItemDelegate):
+    """Draws a table's numbers over a bar as long as the cell's ROLE data says (0-1), to compare them at a glance."""
+    ROLE = Qt.UserRole + 2
+
+    def paint(self, painter, option, index):
+        share = index.data(self.ROLE)
+        if share:
+            rect = QRectF(option.rect).adjusted(3, 4, -3, -4)
+            painter.save()
+            painter.setRenderHint(QPainter.Antialiasing)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor('#e6ebf3'))
+            painter.drawRoundedRect(QRectF(rect.left(), rect.top(), max(rect.width() * share, 4), rect.height()), 4, 4)
+            painter.restore()
+        super().paint(painter, option, index)
