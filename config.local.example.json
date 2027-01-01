@@ -1,4 +1,5 @@
 {
   "credentials_path": "./config/credentials.json",
-  "token_path": "./config/token.json"
+  "token_path": "./config/token.json",
+  "root_folder": "dutyshift"
 }

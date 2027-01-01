@@ -1,622 +1,745 @@
+"""The 割当 step: decide who takes which slot.
 
+Stage 1 (script/count.py) decides how many duties of each kind every doctor should get; stage 2,
+here, finds the assignment that comes closest to it within the department's rules
+(script/rules.py), with PuLP/CBC. optimize_count_and_assign runs both and saves the result.
+"""
+import calendar, collections, datetime
 import numpy as np, pandas as pd
-from collections import namedtuple
-from pulp import LpProblem, LpVariable, LpStatus, lpSum, lpDot, value
-from ortoolpy import addvars, addbinvars
+from pulp import LpProblem, LpVariable, LpStatus, lpSum, value
+
+from script.count import Slot, Doctors, plan_counts, units
 from script.helper import (
-    prep_member2, optimize_count, prep_assign_previous, skip_date_duty, extract_assignment,
-    convert_assignment, extract_closeduty, print_candidate_replacement,
-    class_duty_names, score_class_table, make_solver, warn_if_not_proven_optimal, load_drive_config,
+    make_solver, warn_if_not_proven_optimal, SOLVER_TIME_LIMIT, read_member, active_members, split_lim, score_groups,
+    past_score, read_slots, parse_slots, read_manual_assign, prep_assign_previous, save_results, print_candidates, load_drive_config,
 )
-from script.ect_leader import read_ect_leaders, print_ect_leaders
-from script.drive_io import get_services, prep_drive_paths, read_csv, write_csv, read_member_matrix_csv, SCOPE_DRIVE_FORMS
-from script.parameter import dict_score_classes
+from script.ect_leader import read_leaders, print_leaders
+from script.drive_io import (
+    get_services, prep_drive_paths, resolve_folder_id, list_month_folders, month_folder_path, read_csv, write_csv, read_json, write_json,
+    read_member_matrix_csv, SCOPE_DRIVE_FORMS,
+)
 from script.progress import mark_progress
+from script.rules import builtin_rules, month_rules, parse_staff, seat_key, split_date_duty
 from script.swap import publish_swap
 
+FILENAME_PARAMS = 'solver_params.json'
 
-# What build_assign_model returns. `objective` is the real (fairness) objective expression, held
-# separately from whatever objective is currently set on `prob`, so the elastic recovery path in
-# optimize_count_and_assign can swap objectives on an already-built model instead of paying to
-# rebuild it. `dv_unassigned` is empty ({}) unless the model was built with elastic=True.
-AssignModel = namedtuple('AssignModel',
-                         ['prob', 'dv_assign', 'v_assign_suboptimal', 'v_cnt_deviation',
-                          'v_cnt_limit', 'v_closeduty', 'dict_dv_closeduty', 'dv_unassigned',
-                          'objective'])
-
-
-def _forbid_assignment(prob, var):
-    """Fix an assignment variable to 0 through its upper bound rather than with an `== 0`
-    constraint: a bound costs no constraint row at all and lets CBC's presolve drop the variable
-    outright, where thousands of `== 0` rows (one per unavailable member/slot pair) have to be
-    built in Python, written to the LP file, and read back by the solver first.
-
-    The one case that cannot be a bound is a variable a manual assignment has already pinned to
-    1 -- lowBound=1 with upBound=0 would emit a malformed bound pair -- so that contradiction is
-    stated as a real constraint instead, which CBC reports cleanly as Infeasible (which is what
-    the old `== 0` formulation did for this case too)."""
-    if var.lowBound == 1:
-        prob += (var == 0)
-    else:
-        var.upBound = 0
-
-
-def build_assign_model(d_date_duty, l_member, d_assign_manual, d_availability, d_member,
-                       l_title_fulltime, l_date_duty_fulltime, dict_class_duty,
-                       d_lim_hard, d_lim_exact, type_limit, d_info, d_assign_previous,
-                       dict_closeduty, d_cal, ll_avoid_adjacent,
-                       c_assign_suboptimal, c_cnt_deviation, c_cnt_limit, c_closeduty,
-                       dict_ect_leader, elastic=False):
-    """Build (but do not solve) the Stage-2 assignment MILP.
-
-    dict_ect_leader: script/ect_leader.py::read_ect_leaders's result for the month's ECT days.
-
-    elastic=True additionally gives every must-fill duty slot an "unassigned" binary, letting the
-    model express "this slot cannot be filled by anyone" instead of simply being infeasible. Used
-    only by optimize_count_and_assign's recovery path -- see the comment there."""
-    l_class_duty = class_duty_names(dict_class_duty)
-    l_date_duty = d_date_duty['date_duty'].tolist()
-    set_date_duty = set(l_date_duty)
-
-    # Row/column order of d_availability is relied on positionally below (and by lpDot, which
-    # zips values). Align it to the decision-variable frame explicitly rather than trusting the
-    # caller to have built both in the same order. A slot/member pair with no availability
-    # recorded at all is treated as unavailable, the safe direction.
-    d_availability = d_availability.reindex(index=l_date_duty, columns=l_member).fillna(0)
-
-    ###############################################################################
-    # Initialize assignment problem and model
-    ###############################################################################
-    prob_assign = LpProblem()
-
-    # Binary assignment variables to be optimized
-    dv_assign = pd.DataFrame(np.array(addbinvars(len(d_date_duty), len(l_member))),
-                            index=l_date_duty, columns=l_member)
-    a_assign = dv_assign.to_numpy()
+# The optimizer's settings, on top of what the rules say. Shown in the 割当 tab; what a run used is
+# kept in the month folder's solver_params.json, which the tab starts from the next time
+# (month_params).
+PARAMS_DEFAULT = {
+    'c_assign_suboptimal': 0.00001,    # a slot given to a doctor who answered 可, not 希望
+    'c_cnt_deviation': 0.1,            # one duty more or less than the doctor's target
+    # One duty beyond the roster's limit (type_limit 'soft'). Above c_cnt_deviation: overshooting a
+    # stated limit is worse than missing the target.
+    'c_cnt_limit': 1.0,
+    'c_closeduty': 0.00001,            # duties close to each other, or an overlap to avoid
+    'c_fill': 0.2,                     # a seat left empty that may stay empty ("1-2" doctors)
+    'type_limit': 'soft',              # the roster's limits: 'hard' | 'soft' | 'ignore'
+    'time_limit': SOLVER_TIME_LIMIT,
+    'l_date_duty_fulltime': [],        # slots needing a doctor of a title marked full-time
+    'l_date_duty_skip_manual': [],     # slots to leave open
+    'dict_staff': {},                  # {slot: '2'}: how many doctors, other than usual
+}
+# A back-up duty fixed by hand on a day that doesn't need it: avoid needing it, above all else
+COST_BACKUP_UNNEEDED = 10
+# On top of c_cnt_deviation, per duty beyond the first a doctor is off target: of rosters missing the
+# targets by as much in total, the one that spreads it over more doctors. Too small to change the total
+COST_FAR_OFF = 0.01
 
 
-    ###############################################################################
-    # Manual assignment
-    ###############################################################################
-    # Applied before the availability bounds below so that _forbid_assignment can recognise a
-    # manually-pinned variable and keep the resulting contradiction well-formed.
-    dict_manual = {}
-    for i_date_duty in d_assign_manual.loc[~d_assign_manual['id_member'].isna(), :].index.to_list():
-        date_duty = d_assign_manual.loc[i_date_duty, 'date_duty']
-        id_member = d_assign_manual.loc[i_date_duty, 'id_member']
-        if date_duty in set_date_duty:
-            var = dv_assign.loc[date_duty, id_member]
-            var.lowBound, var.upBound = 1, 1
-            dict_manual[date_duty] = id_member
+def rule_params(rules):
+    """The settings the 割当 tab takes over from the rules: each axis's weights and each rule on
+    the distance between duties."""
+    return {'dict_c_diff_score_current': {key: float(a['weight_month']) for key, a in rules.axes.items()},
+            'dict_c_diff_score_total': {key: float(a['weight_total']) for key, a in rules.axes.items()},
+            'dict_closeduty_thresholds': {key: {'thr_hard': int(c['forbid_days']), 'thr_soft': int(c['avoid_days'])}
+                                          for key, c in rules.close.items()}}
 
 
-    ###############################################################################
-    # Availability per member per date_duty
-    ###############################################################################
-    # Do not assign to a date if not available. Expressed as variable bounds rather than as the
-    # single dense `lpDot(unavailable, assignments) <= 0` row this used to be -- that one row
-    # carried n_date_duty * n_member terms (~10k) and had to be assembled term by term in Python.
-    a_unavailable = (d_availability.to_numpy() == 0)
-    for i_date_duty, i_member in zip(*np.nonzero(a_unavailable)):
-        _forbid_assignment(prob_assign, a_assign[i_date_duty, i_member])
-
-    # Penalize suboptimal assignment. All coefficients are 1, so this is a plain sum over the
-    # masked variables rather than a dot product over the whole matrix.
-    v_assign_suboptimal = lpSum(a_assign[d_availability.to_numpy() == 1])
+# Settings that are about single days: good for the month they were made for only
+L_PARAM_DAY = ['l_date_duty_fulltime', 'l_date_duty_skip_manual', 'dict_staff']
 
 
-    ###############################################################################
-    # Assignment per date_duty
-    ###############################################################################
-    # Assign one member per date_duty for ['am', 'pm', 'day', 'night', 'emnight', 'ect'].
-    l_date_duty_fill = d_date_duty.loc[d_date_duty['duty'].isin(['am', 'pm', 'day', 'night', 'emnight', 'ect']),
-                                       'date_duty'].tolist()
-
-    # Elastic slack: 1 when the slot is left unfilled. Absent (and so the constraints below stay
-    # plain equalities) unless elastic=True.
-    dv_unassigned = {}
-    if elastic:
-        dv_unassigned = {date_duty: LpVariable('unassigned_' + date_duty, cat='Binary')
-                         for date_duty in l_date_duty_fill}
-
-    for date_duty in l_date_duty_fill:
-        if date_duty in dv_unassigned:
-            prob_assign += (lpSum(dv_assign.loc[date_duty]) + dv_unassigned[date_duty] == 1)
-        else:
-            prob_assign += (lpSum(dv_assign.loc[date_duty]) == 1)
-
-    # Cap each OC slot at one member. 'ocday'/'ocnight' are deliberately not in the exactly-one
-    # group above -- an OC slot is needed only when the primary day/night member is not a
-    # designated physician, so an empty OC slot is a valid (and expected) outcome. But without
-    # this cap nothing stopped a *second*, non-designated member being piled onto an OC slot
-    # alongside the designated one: the designation constraint below only counts designated
-    # members, so extra non-designated ones were unconstrained and only indirectly discouraged
-    # by the count-deviation penalty.
-    for date_duty in d_date_duty.loc[d_date_duty['duty'].isin(['ocday', 'ocnight']), 'date_duty'].tolist():
-        prob_assign += (lpSum(dv_assign.loc[date_duty]) <= 1)
-
-    # If non-designated member is assigned to ['day', 'night'] for the same date/time,
-    # assign one designated member per date_duty for ['ocday', 'ocnight']
-    s_member = d_member.set_index('id_member')
-    l_designation = s_member['designation'].reindex(l_member).tolist()
-    a_designation = np.array([l_designation] * 2)
-
-    for duty in ['day', 'night']:
-        for date in d_date_duty[d_date_duty['duty'] == duty]['date'].to_list():
-            date_duty = str(date) + '_' + duty
-            date_duty_oc = str(date) + '_oc' + duty
-            if date_duty_oc in set_date_duty:
-                # Sum of dot product of (normal and oc assignments) and (designation)
-                # Returns number of 'designated' member assigned in the same date/time, which should be 1
-                v_designated = lpSum(lpDot(dv_assign.loc[[date_duty, date_duty_oc]].to_numpy(), a_designation))
-                if date_duty in dv_unassigned:
-                    # ... unless the primary slot could not be filled at all, in which case there
-                    # is nobody for an OC member to cover for either.
-                    prob_assign += (v_designated + dv_unassigned[date_duty] == 1)
-                else:
-                    prob_assign += (v_designated == 1)
+def seed_params(rules, record=None, same_month=False):
+    """What the 割当 tab starts from: PARAMS_DEFAULT and the rules' values, or what an earlier run
+    used (record: its solver_params.json; same_month: it was this month's). Values the rules give are
+    only carried over while the rules still say what they said then (record['base'], or the built-in
+    rules for a record from before there was one), so that a change in the 設定 tab takes effect."""
+    params = {**PARAMS_DEFAULT, **rule_params(rules)}
+    if record:
+        params.update({key: record[key] for key in PARAMS_DEFAULT if key in record and (same_month or key not in L_PARAM_DAY)})
+        base = record.get('base') or rule_params(builtin_rules())
+        for name, dict_rule in rule_params(rules).items():
+            params[name] = {key: record.get(name, {}).get(key, v) if base.get(name, {}).get(key) == v else v
+                            for key, v in dict_rule.items()}
+    return params
 
 
-    ###############################################################################
-    # Force full-time doctor assignment
-    ###############################################################################
-    a_fulltime = s_member['title_short'].reindex(l_member).isin(l_title_fulltime).to_numpy()
-    for date_duty_fulltime in l_date_duty_fulltime:
-        if date_duty_fulltime in set_date_duty:
-            v_fulltime = lpSum(lpDot(dv_assign.loc[date_duty_fulltime].to_numpy(), a_fulltime))
-            if date_duty_fulltime in dv_unassigned:
-                prob_assign += (v_fulltime + dv_unassigned[date_duty_fulltime] == 1)
-            else:
-                prob_assign += (v_fulltime == 1)
-
-
-    ###############################################################################
-    # Penalize limit outliers per member per class_duty
-    ###############################################################################
-    # Variable dataframe of deviation from target
-    dv_deviation_target = pd.DataFrame(np.array(addvars(len(l_member), len(l_class_duty))),
-                                    index=l_member, columns=l_class_duty)
-    # Variable dataframe of deviation from limit
-    dv_deviation_limit = pd.DataFrame(np.array(addvars(len(l_member), len(l_class_duty))),
-                                    index=l_member, columns=l_class_duty)
-
-    # Which date_duty rows count toward each class_duty. The class_ columns are boolean masks, so
-    # a member's count for a class is a plain sum over the selected variables -- no dot product,
-    # and no zero terms for the rows outside the class.
-    dict_mask_class = {class_duty: np.asarray(d_date_duty['class_' + class_duty].to_numpy()) != 0
-                       for class_duty in l_class_duty}
-
-    for i_member, member in enumerate(l_member):
-        for class_duty in l_class_duty:
-            lim_hard = d_lim_hard.loc[member, class_duty]
-            [cnt_min, cnt_max] = lim_hard
-            cnt_target = d_lim_exact.loc[member, class_duty]
-            if np.isnan(cnt_min): # No limit specified for this member/class_duty
-                continue
-            # Built once per (member, class_duty) and reused by all 2-4 constraints below that
-            # reference it. This loop used to rebuild the equivalent lpDot inside every one of
-            # those constraints, re-walking all ~180 date_duty rows up to four times per pair.
-            cnt_assigned = lpSum(a_assign[dict_mask_class[class_duty], i_member])
-            if type_limit == 'ignore':
-                prob_assign += (dv_deviation_limit.loc[member, class_duty] == 0)
-                # Penalize deviation from target
-                prob_assign += (dv_deviation_target.loc[member, class_duty] >= (cnt_assigned - cnt_target))
-                prob_assign += (dv_deviation_target.loc[member, class_duty] >= (cnt_target - cnt_assigned))
-            elif type_limit == 'hard':
-                prob_assign += (dv_deviation_limit.loc[member, class_duty] == 0)
-                if cnt_min == cnt_max:
-                    # Exact count
-                    prob_assign += (cnt_assigned == cnt_min)
-                    prob_assign += (dv_deviation_target.loc[member, class_duty] == 0)
-                else:
-                    # Prohibit outlier from limit
-                    prob_assign += (cnt_assigned >= cnt_min)
-                    prob_assign += (cnt_assigned <= cnt_max)
-                    # Penalize deviation from target
-                    prob_assign += (dv_deviation_target.loc[member, class_duty] >= (cnt_assigned - cnt_target))
-                    prob_assign += (dv_deviation_target.loc[member, class_duty] >= (cnt_target - cnt_assigned))
-            elif type_limit == 'soft':
-                # Penalize outlier from limit. dv_deviation_limit is already >= 0 (ortoolpy's
-                # addvars defaults to lowBound=0), so no explicit non-negativity row is needed.
-                prob_assign += (dv_deviation_limit.loc[member, class_duty] >= (cnt_assigned - cnt_max))
-                prob_assign += (dv_deviation_limit.loc[member, class_duty] >= (cnt_min - cnt_assigned))
-                # Penalize deviation from target
-                prob_assign += (dv_deviation_target.loc[member, class_duty] >= (cnt_assigned - cnt_target))
-                prob_assign += (dv_deviation_target.loc[member, class_duty] >= (cnt_target - cnt_assigned))
-
-    # Kept as two separate objective terms with their own weights: overshooting a member's hard
-    # min/max range (dv_deviation_limit, only reachable under type_limit='soft') is a much worse
-    # outcome than missing their target count by the same amount (dv_deviation_target), and
-    # summing both under one coefficient -- as this used to -- priced them identically.
-    v_cnt_deviation = lpSum(dv_deviation_target.to_numpy())
-    v_cnt_limit = lpSum(dv_deviation_limit.to_numpy())
-
-
-    ###############################################################################
-    # Student twice-assignation availability applied
-    ###############################################################################
-    s_assign_twice = d_info.set_index('id_member')['assign_twice'].reindex(l_member)
-    for member in l_member:
-        assign_twice = s_assign_twice[member]
-        if assign_twice == False:
-            prob_assign += (lpSum(dv_assign.loc[:, member]) <= 1)
-        elif assign_twice == True:
-            prob_assign += (lpSum(dv_assign.loc[:, member]) <= 2)
-
-
-    ###############################################################################
-    # ECT subleader applicability
-    ###############################################################################
-    l_date_duty_ect = d_date_duty.loc[d_date_duty['duty'] == 'ect', 'date_duty'].tolist()
-    s_ect_subleader = s_member['ect_subleader'].reindex(l_member)
-    for member in l_member:
-        if s_ect_subleader[member] == False:
-            for date_duty in l_date_duty_ect:
-                _forbid_assignment(prob_assign, dv_assign.loc[date_duty, member])
-
-
-    ###############################################################################
-    # Avoid overlapping / adjacent / close assignments
-    ###############################################################################
-    # Avoid ['day', 'ocday', 'night', 'emnight', 'ocnight'] in N(thr_interval_daynight) continuous days
-    # Avoid 'ect' in N(thr_interval_ect) continuous days
-    # Avoid ['am','pm'] in N(thr_interval_ampm) continuous days
-
-    # Copied before the missing-member columns are filled in: this used to mutate the caller's
-    # DataFrame in place, and the caller reuses it across model builds.
-    d_assign_previous = d_assign_previous.copy()
-    l_member_missing = [m for m in l_member if m not in d_assign_previous.columns]
-    if l_member_missing:
-        d_assign_previous[l_member_missing] = 0
-
-    def _continuous_date_duty(date_start, thr_interval, l_duty):
-        """The date_duty's of l_duty falling in [date_start, date_start + thr_interval), split
-        into the ones this month's model decides and the ones already fixed last month."""
-        l_cont, l_cont_previous = [], []
-        for date in range(date_start, date_start + thr_interval):
-            for duty in l_duty:
-                date_duty = str(date) + '_' + duty
-                if date_duty in set_date_duty:
-                    l_cont.append(date_duty)
-                if date_duty in d_assign_previous.index:
-                    l_cont_previous.append(date_duty)
-        return l_cont, l_cont_previous
-
-    def _is_manual_override(l_date_duty_cont):
-        """Whether 2+ of a group's date_duty's are themselves manually designated
-        (assign_manual.csv). The closeness rules (N continuous days) are then lifted for the whole
-        group: a stretch the operator is filling by hand, e.g. the New Year holidays, is typically
-        one with too few doctors to keep the interval. ll_avoid_adjacent is stricter, see
-        _cnt_allowed_adjacent."""
-        return sum(date_duty in dict_manual for date_duty in l_date_duty_cont) >= 2
-
-    def _cnt_allowed_adjacent(l_date_duty_cont, l_date_duty_cont_previous, member):
-        """How many duties of one ll_avoid_adjacent group this member may hold: 1, unless the
-        operator pinned 2+ of them to this very member. That allows exactly the pinned slots, for
-        that member only -- pins of two different doctors lift nothing."""
-        n_pinned = sum(dict_manual.get(date_duty) == member for date_duty in l_date_duty_cont)
-        return n_pinned + sum(d_assign_previous.loc[l_date_duty_cont_previous, member]) if n_pinned >= 2 else 1
-
-    # Hard limit of closeness (avoid violence)
-    for closeduty in dict_closeduty.keys():
-        thr_interval_hard = dict_closeduty[closeduty]['thr_hard'] # 1: avoid within same day, 2: avoid within 2 continuous days
-        l_duty = dict_closeduty[closeduty]['l_duty']
-        if thr_interval_hard > 0:
-            for date_start in [d for d in range(-thr_interval_hard + 2, 1)] + d_cal['date'].tolist():
-                l_date_duty_cont, l_date_duty_cont_previous = _continuous_date_duty(date_start, thr_interval_hard, l_duty)
-                if _is_manual_override(l_date_duty_cont):
-                    continue
-                # If the list of continuous date_duty's has more than one item
-                if (len(l_date_duty_cont) + len(l_date_duty_cont_previous)) >= 2:
-                    for i_member, member in enumerate(l_member):
-                        # Assignments within continuous date_duty's should not exceeed 1
-                        prob_assign += (lpSum(dv_assign.loc[l_date_duty_cont, member]) +\
-                                        sum(d_assign_previous.loc[l_date_duty_cont_previous, member]) <= 1)
-
-    # Soft limit of closeness (penalize violence)
-    dict_dv_closeduty = {}
-    for closeduty in dict_closeduty.keys():
-        thr_interval_soft = dict_closeduty[closeduty]['thr_soft']
-        l_duty = dict_closeduty[closeduty]['l_duty']
-        l_date_start = [d for d in range(-thr_interval_soft + 2, 1)] + d_cal['date'].tolist()
-        # Variable dataframe of count of assignments within continuous date_duty's staring from date_start, per member, per closeduty
-        dict_dv_closeduty[closeduty] = pd.DataFrame(np.array(addvars(len(l_date_start),len(l_member))), index=l_date_start, columns=l_member)
-        for date_start in l_date_start:
-            l_date_duty_cont, l_date_duty_cont_previous = _continuous_date_duty(date_start, thr_interval_soft, l_duty)
-            # Same manual-override exemption the hard limit above applies. Without it a pair of
-            # slots the operator deliberately gave to the same member kept charging the objective
-            # a penalty they could do nothing about, which then displaced genuine trade-offs
-            # elsewhere in the month. The variables stay in place (at 0) so that the reporting in
-            # helper.py::extract_closeduty still sees a full grid.
-            if _is_manual_override(l_date_duty_cont):
-                continue
-            if (len(l_date_duty_cont) + len(l_date_duty_cont_previous)) < 2:
-                continue
-            # Check if count of assignment per member per continuous date_duty's > 1 (penalize if so)
-            for member in l_member:
-                # var >= (count - 1), and var >= 0 (ortoolpy's addvars defaults to lowBound=0),
-                # and var is minimized, resulting in: var = 0 if count = 0, 1 (no penalty);
-                # var = count - 1 if count > 1 (penalty)
-                prob_assign += (dict_dv_closeduty[closeduty].loc[date_start, member] >=\
-                                (lpSum(dv_assign.loc[l_date_duty_cont, member]) + sum(d_assign_previous.loc[l_date_duty_cont_previous, member]) - 1))
-    v_closeduty = lpSum([lpSum(dv_closeduty.to_numpy()) for dv_closeduty in dict_dv_closeduty.values()])
-
-    # Avoid overlapping duties:
-    #       [same-date 'pm', 'night', 'emnight' and 'ocnight'],
-    #   and ['night', 'emnight', 'ocnight' and following-date 'ect','am']
-    for date in [0] + d_cal['date'].tolist():
-        for l_avoid_adjacent in ll_avoid_adjacent:
-            l_avoid = [str(date + avoid[1]) + '_' + avoid[0] for avoid in l_avoid_adjacent]
-            # Check if date_duty exists
-            l_date_duty_cont = [date_duty for date_duty in l_avoid if date_duty in set_date_duty]
-            l_date_duty_cont_previous = [date_duty for date_duty in l_avoid if date_duty in d_assign_previous.index]
-
-            if (len(l_date_duty_cont) + len(l_date_duty_cont_previous)) >= 2:
-                for member in l_member:
-                    prob_assign += (lpSum(dv_assign.loc[l_date_duty_cont, member]) +\
-                                    sum(d_assign_previous.loc[l_date_duty_cont_previous, member])
-                                    <= _cnt_allowed_adjacent(l_date_duty_cont, l_date_duty_cont_previous, member))
-
-    ###############################################################################
-    # Avoid ECT from the leader's team
-    ###############################################################################
-    l_date_ect = d_date_duty.loc[d_date_duty['duty'] == 'ect', 'date'].tolist()
-    for date in l_date_ect:
-        team_leader = dict_ect_leader.get(date, {}).get('team')
-        if team_leader is None:
-            continue  # leader unknown, or not in any team
-        l_id_member_team = d_member.loc[d_member['team'] == team_leader, 'id_member'].to_list()
-        for id_member in l_id_member_team:
-            # A doctor the operator pinned there stays: excluding them would only make the model
-            # infeasible.
-            if id_member in dv_assign.columns and dict_manual.get(str(date) + '_ect') != id_member:
-                _forbid_assignment(prob_assign, dv_assign.loc[str(date) + '_ect', id_member])
-
-
-    ###############################################################################
-    # Define objective function to be minimized
-    ###############################################################################
-    objective = (c_assign_suboptimal * v_assign_suboptimal
-                 + c_cnt_deviation * v_cnt_deviation
-                 + c_cnt_limit * v_cnt_limit
-                 + c_closeduty * v_closeduty)
-    prob_assign += objective
-
-    return AssignModel(prob_assign, dv_assign, v_assign_suboptimal, v_cnt_deviation, v_cnt_limit,
-                       v_closeduty, dict_dv_closeduty, dv_unassigned, objective)
-
-
-def optimize_assign(*args, solver=None, **kwargs):
-    """Build and solve the Stage-2 assignment MILP; returns the solved AssignModel."""
-    model = build_assign_model(*args, **kwargs)
-    model.prob.solve(solver if solver is not None else make_solver())
-    return model
-
-
-def optimize_count_and_assign(config, year_plan, month_plan, year_start, month_start,
-                              dict_c_diff_score_current, dict_c_diff_score_total,
-                              l_date_duty_skip_manual, dict_closeduty, ll_avoid_adjacent,
-                              l_title_fulltime, l_date_duty_fulltime, type_limit,
-                              c_assign_suboptimal, c_cnt_deviation, c_cnt_limit, c_closeduty,
-                              dict_score_duty, dict_class_duty):
-
+def month_params(config, year_plan, month_plan, rules):
+    """(what the 割当 tab's settings start from, where that is from): this month's last run, else
+    the last month that has a record, else the defaults."""
     services = get_services(config, SCOPE_DRIVE_FORMS)
-    dp = prep_drive_paths(config, services, year_plan, month_plan, prefix_dir='asgn')
-    solver = make_solver()
+    ym = '{:04d}{:02d}'.format(year_plan, month_plan)
+    l_month = [m for m in list_month_folders(services.drive, resolve_folder_id(services.drive, '')) if m <= ym]
+    for month in sorted(l_month, reverse=True)[:4]:
+        id_month = resolve_folder_id(services.drive, month_folder_path(int(month[:4]), int(month[4:])))
+        record = read_json(services.drive, id_month, FILENAME_PARAMS, default=None)
+        if record:
+            return seed_params(rules, record, same_month=month == ym), \
+                'この月の前回の実行で使った値' if month == ym else '{}月の値'.format(int(month[4:]))
+    return seed_params(rules), '既定の値'
+
+
+###############################################################################
+# What the month asks for, and who can do it
+###############################################################################
+def prep_slots(rules, d_slot, d_member, d_availability, dict_pin, params, dict_leader, month):
+    """Every slot the model fills, as script/count.py's Slots, and dict_open: {slot: seats nobody
+    can take}, for all of them. Prints what the operator should know.
+
+    A doctor can take a slot they answered 可/希望 for, if their title and qualifications allow,
+    unless the day's leader is from their team. A doctor fixed to a slot by hand gets it whatever
+    the rules say."""
+    label = lambda key: rules.slot_label(month, key)
+    dict_name = dict(zip(d_member['id_member'], d_member['name_jpn']))
+    dict_duty = {m['id_member']: set(rules.member_duties(m)) for _, m in d_member.iterrows()}
+    qualified = {q: {i for i, flag in rules.flags(d_member, q).items() if flag} for q in rules.qualification}
+    dict_team = dict(zip(d_member['id_member'], d_member[rules.leader['team']])) if rules.leader else {}
+    l_key = d_slot['date_duty'].tolist()
+
+    l_skip, l_unknown = parse_slots(params['l_date_duty_skip_manual'], rules, l_key)
+    if l_skip:
+        print('  割り当てない枠: ' + '、'.join(label(key) for key in l_skip))
+    if l_unknown:
+        print('  [注意] 「割り当てない枠」の次の指定は、どの枠にも当てはまりません: ' + '、'.join(l_unknown))
+
+    l_slot, dict_open, l_nobody, l_short, l_override = [], {}, [], [], []
+    set_held = {'{}_{}'.format(date, duty) for date, duty in zip(d_slot['date'], d_slot['duty'])} - set(l_skip)
+    for _, row in d_slot.iterrows():
+        key, duty, backup = row['date_duty'], row['duty'], row['duty'] in rules.backups
+        cnt_min, cnt_max = int(row['cnt_min']), int(row['cnt_max'])
+        if key in l_skip:
+            dict_open[key] = max(cnt_min, 1)
+            continue
+        if cnt_max == 0:
+            set_held.discard(key)   # not held, by the 割当 tab's own setting for this month
+            continue
+        l_pin = [m for m in dict_pin.get(key, []) if m in dict_name]
+        team = (dict_leader.get(row['date']) or {}).get('team') if rules.leader and duty == rules.leader['duty'] else None
+
+        def problem(m):
+            """Why the rules keep a doctor from this slot, or None."""
+            if duty not in dict_duty[m]:
+                return '担当の対象ではありません'
+            if backup and m not in qualified[rules.duty[duty]['backup_without']]:
+                return rules.qualification[rules.duty[duty]['backup_without']]['name'] + 'ではありません'
+            if team is not None and dict_team[m] == team:
+                return 'リーダーと同じチームです'
+            return None
+        l_can = [m for m in dict_name if d_availability.at[key, m] > 0 and problem(m) is None]
+        for m in l_pin:
+            reason = problem(m) or (None if d_availability.at[key, m] > 0 else '「不可」または回答なしです')
+            if reason:
+                l_override.append('{}：{}（{}）'.format(label(key), dict_name[m], reason))
+            if m not in l_can:
+                l_can.append(m)
+
+        # Fewer doctors than the slot wants: the seats nobody can take stay open. Likewise a seat for
+        # a qualification nobody available has.
+        dict_need, n_reserved = {}, 0
+        for q, n in rules.duty[duty]['need'].items():
+            n_can = sum(m in qualified[q] for m in l_can)
+            dict_need[q] = min(n, n_can)
+            if n_can < n and l_can:
+                n_reserved = max(n_reserved, n - n_can)
+                l_short.append('{}（{}が {} 名必要、担当できるのは {} 名）'.format(label(key), rules.qualification[q]['name'], n, n_can))
+        n_high = max(min(cnt_max - n_reserved, len(l_can)), len(l_pin), 0)
+        n_low = max(min(cnt_min, n_high), len(l_pin))
+        for q, n in dict_need.items():   # seats already fixed to doctors without it can't be used for it
+            dict_need[q] = min(n, n_high - sum(m not in qualified[q] for m in l_pin))
+            if dict_need[q] < n:
+                l_override.append('{}：{}が {} 名必要ですが、固定した先生で枠が埋まります'.format(label(key), rules.qualification[q]['name'], n))
+        if backup:
+            # With nobody to take it, the seat is still asked for when needed: that is what sends the
+            # main duty to a qualified doctor
+            n_high = max(n_high, 1)
+            n_low = max(n_low, min(cnt_min, 1))
+        elif not l_can:
+            l_nobody += [key] * (cnt_min > 0)
+            dict_open[key] = cnt_min
+            set_held.discard(key)
+            continue
+        elif n_low < cnt_min and not n_reserved:
+            l_short.append('{}（{} 名必要、担当できるのは {} 名）'.format(label(key), cnt_min, len(l_can)))
+        l_slot.append(Slot(key, int(row['date']), duty, n_low, n_high, tuple(l_can), tuple(l_pin), dict_need, backup,
+                           frozenset(k for k in rules.classes if row['class_' + k]), {a: float(row['score_' + a]) for a in rules.axes}))
+
+    # A back-up duty without any main duty that day stays empty
+    l_slot = [s for s in l_slot if not s.backup or s.pins
+              or any('{}_{}'.format(s.date, main) in set_held for main in rules.duty[s.duty]['backup_for'])]
+    dict_used = {key: [dict_name[m] for m in l if m in dict_name] for key, l in dict_pin.items() if key in set_held}
+    if any(dict_used.values()):
+        print('  固定した枠: ' + '、'.join('{} {}'.format(label(key), '・'.join(l)) for key, l in dict_used.items() if l))
+    l_unused = ['{} {}'.format(label(key), dict_name.get(m, 'ID {}'.format(m))) for key, l in dict_pin.items() for m in l
+                if key not in set_held or m not in dict_name]
+    if l_unused:
+        print('  [注意] 割り当てない枠か、在籍中の先生ではないため、使わない固定: ' + '、'.join(l_unused))
+    if l_override:
+        print('  [注意] 決まりに合いませんが、固定のとおり割り当てます:')
+        for text in l_override:
+            print('         ' + text)
+    if l_nobody:
+        print('  [注意] 担当できる先生がいない枠: ' + '、'.join(label(key) for key in l_nobody))
+    if l_short:
+        print('  [注意] 担当できる先生が足りない枠（足りない分は未定にします）: ' + '、'.join(l_short))
+    return l_slot, dict_open, qualified
+
+
+def reachable_limits(d_lim_hard, l_slot, rules, d_member):
+    """d_lim_hard with each limit brought within reach: a lower one no higher than the number of
+    slots the doctor can take, an upper one no lower than what is fixed by hand."""
+    d = d_lim_hard.copy()
+    dict_name, l_text, l_over = dict(zip(d_member['id_member'], d_member['name_jpn'])), [], []
+    for key, c in rules.classes.items():
+        n_can = collections.Counter(m for s in l_slot if key in s.classes for m in s.can)
+        n_pin = collections.Counter(m for s in l_slot if key in s.classes for m in s.pins)
+        l_cell = []
+        for m, (low, high) in zip(d.index, d_lim_hard[key]):
+            if low > n_can[m]:
+                l_text.append('{}（{}：下限 {} 回、担当できる枠 {}）'.format(dict_name[m], c['name'], low, n_can[m]))
+            if high < n_pin[m]:
+                l_over.append('{}（{}：上限 {} 回、固定 {} 枠）'.format(dict_name[m], c['name'], high, n_pin[m]))
+            l_cell.append([low, high] if np.isnan(low) else [min(low, n_can[m]), max(high, n_pin[m])])
+        d[key] = l_cell
+    if l_text:
+        print('  [注意] 名簿の下限の回数に届かない先生: ' + '、'.join(l_text))
+    if l_over:
+        print('  [注意] 固定した枠だけで名簿の上限の回数を超える先生: ' + '、'.join(l_over))
+    return d
+
+
+def fixed_doctors(l_slot, l_link):
+    """{slot: the doctors sure to be in it}: those fixed by hand, in the slot itself or in one whose
+    doctors are all in this one (l_link)."""
+    dict_size, dict_fixed = {s.key: (s.lo, s.hi) for s in l_slot}, {s.key: set(s.pins) for s in l_slot}
+    l_in = l_link + [(small, large) for large, small in l_link if dict_size[large] == dict_size[small]]
+    n_before = -1
+    while sum(map(len, dict_fixed.values())) != n_before:
+        n_before = sum(map(len, dict_fixed.values()))
+        for key, key_other in l_in:
+            dict_fixed[key] |= dict_fixed[key_other]
+    return dict_fixed
+
+
+def tied_slots(rules, l_slot, n_day):
+    """The slots a "same doctor" rule ties together: [(rule, Slot, Slot)], the first for at least as
+    many doctors as the second. Not across months."""
+    dict_slot, l_tie = {s.key: s for s in l_slot}, []
+    for o, group in rules.overlap_groups('same'):
+        for date in range(1, n_day + 1):
+            l_key = ['{}_{}'.format(date + offset, duty) for duty, offset in group]
+            l = sorted([dict_slot[key] for key in l_key if key in dict_slot], key=lambda s: (-s.hi, -s.lo))
+            l_tie += [(o, large, small) for large, small in zip(l, l[1:])]
+    return l_tie
+
+
+def link_slots(rules, l_slot, n_day, month, qualified):
+    """Of tied_slots, those the model ties together, [(slot, slot)], all doctors of the second being in
+    the first: all but where the doctors fixed by hand leave no room for it."""
+    dict_slot, l_link = {s.key: s for s in l_slot}, []
+
+    def has_room(key, set_fixed):
+        s = dict_slot[key]
+        n_reserved = max([n - len(set_fixed & qualified[q]) for q, n in s.need.items()], default=0)
+        return set_fixed <= set(s.can) and len(set_fixed) + max(n_reserved, 0) <= s.hi
+    for o, large, small in tied_slots(rules, l_slot, n_day):
+        l_new = l_link + [(large.key, small.key)]
+        if all(has_room(key, set_fixed) for key, set_fixed in fixed_doctors(l_slot, l_new).items() if set_fixed):
+            l_link = l_new
+        else:
+            print('  [注意] 固定した先生に合わせて、「{}」を {} では守りません。'.format(o['name'], rules.slot_label(month, large.key)))
+    return l_link
+
+
+###############################################################################
+# The model
+###############################################################################
+# What build_assign_model builds the model from. l_link: link_slots. d_target: count.py::plan_counts.
+# fulltime: the doctors of full-time titles; l_fulltime: the slots that need one. dict_cap:
+# {id_member: most duties this month}, from the survey's questions. dict_previous:
+# helper.py::prep_assign_previous. dict_thr: {close rule: {'thr_hard', 'thr_soft'}}
+AssignData = collections.namedtuple('AssignData', 'rules l_slot l_link doctors d_target d_availability fulltime l_fulltime '
+                                                  'dict_cap dict_previous dict_thr n_day')
+
+# `cost` is the real objective, its parts (unweighted) in dict_part, held separately from whatever
+# objective is set on `prob`, so that the recovery in solve() can swap objectives on a model
+# already built. x: {(slot, id_member): variable}. dict_unfilled, dict_lacking: {slot: variable}, empty
+# unless built with elastic=True. dict_close: {(rule, first day, id_member): variable}. l_lifted: the
+# rules not kept because of doctors fixed by hand, for print_lifted: [(what, id_member or None for
+# everybody, [slot, ...])], a slot of the month before having day 0 or below.
+AssignModel = collections.namedtuple('AssignModel', 'prob x dict_part cost dict_unfilled dict_lacking dict_close l_lifted')
+
+
+def build_assign_model(data, params, elastic=False):
+    """Build (but do not solve) the Stage-2 MILP.
+
+    elastic=True gives every slot seats that may stay unfilled, letting the model express "this
+    slot cannot be filled by anyone" instead of simply being infeasible. Where doctors fixed by hand
+    take all the seats, it may also lack the qualified (or full-time) doctor it needs. Used only by
+    solve()'s recovery."""
+    rules, l_member, qualified = data.rules, data.doctors.l_member, data.doctors.qualified
+    d_lim_hard, type_limit = data.doctors.d_lim_hard, params['type_limit']
+    dict_slot = {s.key: s for s in data.l_slot}
+    dict_fixed = fixed_doctors(data.l_slot, data.l_link)
+    dict_pin = {m: {key for key, set_fixed in dict_fixed.items() if m in set_fixed} for m in l_member}
+    prob = LpProblem('assign')
+
+    # One binary per slot and doctor who can take it; 1 from the start where fixed by hand
+    x = {(s.key, m): LpVariable('x_{}_{}'.format(s.key, m), int(m in s.pins), 1, 'Integer') for s in data.l_slot for m in s.can}
+
+    def taken(l_key, m):
+        """The variables of these slots for one doctor."""
+        return [x[key, m] for key in l_key if (key, m) in x]
 
     ###############################################################################
-    # Optimize exact assignment count
+    # Doctors per slot
     ###############################################################################
-    print('[1/4] Optimizing assignment counts...')
+    dict_unfilled, dict_lacking, l_excess = {}, {}, []
+    if elastic:
+        dict_unfilled = {s.key: LpVariable('unfilled_' + s.key, 0, max([s.hi, 1] + list(s.need.values())), 'Integer')
+                         for s in data.l_slot}
+        dict_lacking = {s.key: LpVariable('lacking_' + s.key, 0) for s in data.l_slot if s.pins or s.need or s.key in data.l_fulltime}
+    for s in data.l_slot:
+        n_doctor, v_unfilled = lpSum(x[s.key, m] for m in s.can), dict_unfilled.get(s.key, 0)
+        if not s.backup:
+            if s.lo == s.hi:
+                prob += (n_doctor + v_unfilled == s.hi) if elastic else (n_doctor == s.hi)
+            else:
+                prob += (n_doctor + v_unfilled <= s.hi)
+                if s.lo:
+                    prob += (n_doctor + v_unfilled >= s.lo)
+            v_used = 1
+            if s.need and not s.lo:   # may stay empty: the qualification is only needed if it doesn't
+                v_used = LpVariable('used_' + s.key, cat='Binary')
+                prob += (n_doctor <= s.hi * v_used)
+            for q, n in s.need.items():
+                if n > 0:
+                    prob += (lpSum(x[s.key, m] for m in s.can if m in qualified[q]) + v_unfilled + dict_lacking.get(s.key, 0) >= n * v_used)
+            continue
 
-    s_cnt_class_duty = read_csv(services.drive, dp.id_month, 'cnt_class_duty.csv', index_col=0).squeeze(1)
+        # A back-up duty is taken exactly when somebody is in its main duties but nobody with the
+        # qualification. (Only doctors who have it can take the back-up duty: see prep_slots.)
+        # Fixed by hand on a day that doesn't need it, it costs COST_BACKUP_UNNEEDED, which makes
+        # the main duties go to doctors without the qualification if at all possible.
+        q = rules.duty[s.duty]['backup_without']
+        l_main = [dict_slot[key] for key in ('{}_{}'.format(s.date, main) for main in rules.duty[s.duty]['backup_for']) if key in dict_slot]
+        l_with = [x[main.key, m] for main in l_main for m in main.can if m in qualified[q]]
+        l_without = [x[main.key, m] for main in l_main for m in main.can if m not in qualified[q]]
+        n_main, v_excess = sum(main.hi for main in l_main), 0
+        if s.pins:
+            v_excess = LpVariable('excess_' + s.key, 0)
+            l_excess.append(v_excess)
+        if n_main <= 1 and s.lo == s.hi == 1:
+            prob += (n_doctor + v_unfilled - v_excess == lpSum(l_without))
+            continue
+        v_needed = LpVariable('needed_' + s.key, cat='Binary')
+        v_empty = LpVariable('empty_' + s.key, cat='Binary')
+        n_in_main = lpSum(l_with) + lpSum(l_without)
+        prob += (n_in_main <= n_main * (1 - v_empty))
+        prob += (n_in_main >= 1 - v_empty)
+        prob += (lpSum(l_with) <= n_main * (1 - v_needed))
+        prob += (lpSum(l_with) + v_needed + v_empty >= 1)
+        prob += (v_needed + v_empty <= 1)
+        prob += (n_doctor + v_unfilled >= s.lo * v_needed)
+        prob += (n_doctor - v_excess <= s.hi * v_needed)
 
-    # Prepare data of member specs and assignment limits
-    d_member, d_score_past, d_lim_hard, d_lim_soft, d_grp_score \
-        = prep_member2(dp, year_plan, month_plan, year_start, month_start, dict_score_duty)
-    # id_member, not d_member's row index: d_member carries a plain 0..n-1 index (assigned in
-    # helper.py::read_member) while d_lim_hard, d_availability and assign_manual.csv are all keyed
-    # by id_member. The two only coincided as long as every id_member happened to equal its own
-    # row number in the config/member sheet.
-    l_member = d_member['id_member'].tolist()
-
-    # TODO: equilize 3 continous holidays assignment count
-    dict_score_class = score_class_table(dict_score_duty, dict_class_duty, dict_score_classes)
-    d_score_class = pd.DataFrame(dict_score_class)
-
-    # Optimize assignment counts except OC
-    status_opt_notoc, loss_opt_notoc,\
-    d_lim_exact_notoc, d_score_current_notoc, d_score_total_notoc,\
-    d_sigma_diff_score_current_notoc, d_sigma_diff_score_total_notoc = \
-        optimize_count(d_member, s_cnt_class_duty, d_lim_hard, d_score_past,
-                       d_score_class, d_grp_score, dict_c_diff_score_current, dict_c_diff_score_total,
-                       l_type_score=['ampm', 'daynight', 'ampmdaynight', 'ect'],
-                       l_class_duty=['ampm', 'daynight_tot', 'night_em', 'ect'],
-                       solver=solver)
-    if not status_opt_notoc:
-        print('  [ERROR] Assignment count optimization failed (non-OC)')
-        return [None] * 8
-
-    # Optimize assignment counts of OC
-    ln_daynight = d_lim_exact_notoc['daynight_tot'].tolist()
-    l_designation = d_member['designation'].tolist()
-    # round(), not int(): these counts come back from CBC as floats, so a count that solved to
-    # 2.9999999 used to be truncated to 2 and quietly shifted the whole month's OC target by one.
-    n_oc_required = int(round(sum([x * (y == False) for x, y in zip(ln_daynight, l_designation)])))
-    s_cnt_class_duty['oc_tot'] = n_oc_required
-
-    status_opt_oc, loss_opt_oc,\
-    d_lim_exact_oc, d_score_current_oc, d_score_total_oc,\
-    d_sigma_diff_score_current_oc, d_sigma_diff_score_total_oc = \
-        optimize_count(d_member, s_cnt_class_duty, d_lim_hard, d_score_past,
-                    d_score_class, d_grp_score, dict_c_diff_score_current, dict_c_diff_score_total,
-                    l_type_score=['oc'],
-                    l_class_duty=['oc_tot'],
-                    solver=solver)
-
-    if not status_opt_oc:
-        print('  [ERROR] Assignment count optimization failed (OC)')
-        return [None] * 8
-
-    d_lim_exact = pd.concat([d_lim_exact_notoc, d_lim_exact_oc], axis=1)
-    for col in d_lim_hard.columns:
-        if not col in d_lim_exact.columns:
-            d_lim_exact[col] = [x[0] for x in d_lim_hard[col].tolist()]
-    d_lim_exact = d_lim_exact[d_lim_hard.columns]
-
-    d_score_current = pd.concat([d_score_current_notoc, d_score_current_oc], axis=1)
-    d_score_total = pd.concat([d_score_total_notoc, d_score_total_oc], axis=1)
-
-    print('  Done (losses: ' + str(round(loss_opt_notoc, 2)) + ' non-OC, ' + str(round(loss_opt_oc, 2)) + ' OC)')
+    # Slots that need a full-time doctor
+    for key in data.l_fulltime:
+        if key in dict_slot:
+            prob += (lpSum(x[key, m] for m in dict_slot[key].can if m in data.fulltime)
+                     + dict_unfilled.get(key, 0) + dict_lacking.get(key, 0) >= 1)
 
     ###############################################################################
-    # Load and prepare data for duty assignment
+    # Duties per doctor
     ###############################################################################
-    print('[2/4] Preparing assignment data...')
-    # Prepare data of member availability
-    d_date_duty_noskip = read_csv(services.drive, dp.id_month, 'date_duty.csv')
-    d_cal = read_csv(services.drive, dp.id_month, 'calendar.csv')
-    d_assign_manual = read_csv(services.drive, dp.id_month, 'assign_manual.csv')
-    d_info = read_csv(services.drive, dp.id_month, 'info.csv')
-    d_availability_noskip = read_member_matrix_csv(services.drive, dp.id_month, 'availability.csv')
-    d_availability_noskip = d_availability_noskip[l_member]
-    d_availability_ratio = read_csv(services.drive, dp.id_month, 'availability_ratio.csv', index_col=0)
-    d_assign_previous = prep_assign_previous(dp, year_plan, month_plan)
-    d_date_duty, d_availability, l_date_duty_unavailable, l_date_duty_unavailable_notoc, l_date_duty_manual_assign, l_date_duty_skip =\
-        skip_date_duty(d_date_duty_noskip, d_availability_noskip, d_availability_ratio, d_assign_manual, l_date_duty_skip_manual, True)
+    # Overshooting a doctor's range (only possible with type_limit 'soft') and missing their target
+    # are two terms with their own weights: the first is a much worse outcome than the second.
+    l_over_limit, l_off_target, l_far_off = [], [], []
+    for key, c in rules.classes.items():
+        l_key = [s.key for s in data.l_slot if key in s.classes]
+        # Who is compared with somebody on a score these duties count toward: without limits of
+        # their own, only they are held to the target
+        set_compared = {m for axis, a in rules.axes.items() if any(dict_slot[k].scores[axis] for k in l_key)
+                        for l in data.doctors.dict_compare[axis].values() for m in l}
+        for m in l_member:
+            low, high = d_lim_hard.loc[m, key]
+            target = data.d_target.loc[m, key]
+            has_limit = not np.isnan(low)
+            has_target = not np.isnan(target) and (has_limit or m in set_compared)
+            l_taken = taken(l_key, m)
+            if not (has_limit or has_target) or not (l_taken or target):
+                continue
+            n_taken = lpSum(l_taken)
+            if has_limit and type_limit == 'hard' and l_taken:
+                if low == high:
+                    prob += (n_taken == low)
+                    continue
+                prob += (n_taken >= low)
+                prob += (n_taken <= high)
+            elif has_limit and type_limit == 'soft':
+                v_over = LpVariable('over_{}_{}'.format(key, m), 0)
+                prob += (v_over >= n_taken - high)
+                prob += (v_over >= low - n_taken)
+                l_over_limit.append(v_over)
+            if has_target:
+                v_off = LpVariable('off_{}_{}'.format(key, m), 0)
+                prob += (v_off >= n_taken - target)
+                prob += (v_off >= target - n_taken)
+                l_off_target.append(v_off)
+                v_far = LpVariable('far_{}_{}'.format(key, m), 0)
+                prob += (v_far >= v_off - 1)
+                l_far_off.append(v_far)
 
-    # Who leads ECT each day: their team stays out of that day's ECT duty
-    l_date_ect = d_date_duty.loc[d_date_duty['duty'] == 'ect', 'date'].tolist()
-    dict_ect_leader = read_ect_leaders(services.sheets, load_drive_config(services.drive, dp.id_config),
-                                       year_plan, month_plan, l_date_ect, d_member)
-    print_ect_leaders(dict_ect_leader, year_plan, month_plan)
+    # What the doctor answered about how many they can take
+    l_lifted = []
+    for m, n in data.dict_cap.items():
+        l_taken = taken(dict_slot, m)
+        if len(l_taken) > n:
+            prob += (lpSum(l_taken) <= max(n, len(dict_pin[m])))
+        if len(dict_pin[m]) > n:
+            l_lifted += [('希望調査の回答では、この月は {} 回までです'.format(n), m, [key]) for key in dict_slot if key in dict_pin[m]]
 
     ###############################################################################
-    # Optimize assignment
+    # Duties going together
     ###############################################################################
-    print('[3/4] Solving member assignment...')
+    def in_model(date, duty):
+        key = '{}_{}'.format(date, duty)
+        return key if key in dict_slot else None
 
-    def _build(elastic=False):
-        return build_assign_model(d_date_duty, l_member, d_assign_manual, d_availability, d_member,
-                                  l_title_fulltime, l_date_duty_fulltime, dict_class_duty,
-                                  d_lim_hard, d_lim_exact, type_limit, d_info, d_assign_previous,
-                                  dict_closeduty, d_cal, ll_avoid_adjacent,
-                                  c_assign_suboptimal, c_cnt_deviation, c_cnt_limit, c_closeduty,
-                                  dict_ect_leader, elastic=elastic)
+    # The same doctor in all of them. Of slots of different sizes, the smaller one's doctors are all in
+    # the larger
+    for key_large, key_small in data.l_link:
+        large, small = dict_slot[key_large], dict_slot[key_small]
+        for m in dict.fromkeys(large.can + small.can):
+            v_large, v_small = lpSum(taken([key_large], m)), lpSum(taken([key_small], m))
+            if (large.lo, large.hi) == (small.lo, small.hi):
+                prob += (v_large == v_small)
+            else:
+                prob += (v_small <= v_large)
+    dict_unit = units(list(dict_slot), data.l_link)
 
-    model = _build()
+    def unit_before(date, duty):
+        """What stands for a duty of the month before, likewise."""
+        for i, (_, group) in enumerate(rules.overlap_groups('same')):
+            for duty_together, offset in group:
+                if duty_together == duty:
+                    return i, date - offset
+        return date, duty
+
+    # At most one of them for one doctor; or, if "avoid", one preferably. Slots the operator fixed to
+    # this very doctor are allowed, for that doctor only -- two different doctors lift nothing.
+    # Day 0 is the last day of the month before.
+    l_avoided = []
+    l_rule = [(group, None) for group in rules.forbidden_groups()] \
+        + [(group, float(o['weight'])) for o, group in rules.overlap_groups('avoid')]
+    for group, weight in l_rule:
+        for date in range(data.n_day + 1):
+            l_key = [key for key in (in_model(date + offset, duty) for duty, offset in group) if key]
+            l_previous = [(date + offset, duty) for duty, offset in group if (date + offset, duty) in data.dict_previous]
+            if len(l_key) + len(l_previous) < 2:
+                continue
+            for m in l_member:
+                l_taken, l_fixed = taken(l_key, m), [key for key in l_key if key in dict_pin[m]]
+                l_before = ['{}_{}'.format(*key) for key in l_previous if m in data.dict_previous[key]]
+                n_free = max(1 - len(l_before), len(l_fixed))
+                if weight is None and l_fixed and len(l_before) + len(l_fixed) > 1:
+                    l_lifted.append(('いっしょには担当できない枠です', m, l_before + l_fixed))
+                if len(l_taken) <= n_free:
+                    continue
+                if weight is None:
+                    prob += (lpSum(l_taken) <= n_free)
+                else:
+                    v_avoid = LpVariable('avoid_{}'.format(len(l_avoided)), 0)
+                    prob += (v_avoid >= lpSum(l_taken) - n_free)
+                    l_avoided.append(weight * v_avoid)
+
+    # No more than `max` of them within so many days, hard and soft. A stretch where the operator
+    # fixed more than that by hand, e.g. the New Year holidays, is typically one with too few
+    # doctors to keep the distance: there the rule is lifted for everybody. Slots one doctor takes
+    # together count once.
+    dict_tied = units(list(dict_slot), [(large.key, small.key) for _, large, small in tied_slots(rules, data.l_slot, data.n_day)])
+    dict_close, l_close = {}, []
+    for key_rule, c in rules.close.items():
+        for thr, hard in ((data.dict_thr[key_rule]['thr_hard'], True), (data.dict_thr[key_rule]['thr_soft'], False)):
+            for date_start in range(2 - thr, data.n_day + 1) if thr > 0 else ():
+                l_day = range(date_start, date_start + thr)
+                l_key = [key for date in l_day for key in (in_model(date, duty) for duty in c['duties']) if key]
+                l_previous = [(date, duty) for date in l_day for duty in c['duties'] if (date, duty) in data.dict_previous]
+                # Of slots taken together, the largest stands for all
+                dict_first = {}
+                for key in sorted(l_key, key=lambda key: -dict_slot[key].hi):
+                    dict_first.setdefault(dict_unit[key], key)
+                l_pinned = [key for key in l_key if dict_fixed[key]]
+                if len(dict_first) + len(l_previous) <= c['max']:
+                    continue
+                if len({dict_tied[key] for key in l_pinned}) > c['max']:
+                    if hard:
+                        l_lifted += [('この前後では「{}」の間隔の決まりを守りません'.format(c['name']), None, [key]) for key in l_pinned]
+                    continue
+                for m in l_member:
+                    l_taken = taken(dict_first.values(), m)
+                    l_before = [key for key in l_previous if m in data.dict_previous[key]]
+                    n_previous = len({unit_before(*key) for key in l_before})
+                    if hard:
+                        l_fixed = [key for key in l_pinned if key in dict_pin[m]]
+                        n_fixed = len({dict_unit[key] for key in l_fixed})
+                        n_free = max(c['max'] - n_previous, n_fixed)
+                        if l_fixed and n_previous + n_fixed > c['max']:
+                            l_lifted.append(('「{}」の間隔の決まりに合いません'.format(c['name']), m,
+                                             ['{}_{}'.format(*key) for key in l_before] + l_fixed))
+                        if len(l_taken) > n_free:
+                            prob += (lpSum(l_taken) <= n_free)
+                    elif l_taken and len(l_taken) + n_previous > c['max']:
+                        v_close = LpVariable('close_{}_{}_{}'.format(key_rule, date_start + 100, m), 0)
+                        prob += (v_close >= lpSum(l_taken) + n_previous - c['max'])
+                        dict_close[key_rule, date_start, m] = v_close
+                        l_close.append(float(c['weight']) * v_close)
+
+    ###############################################################################
+    # What to keep small
+    ###############################################################################
+    dict_part = {
+        'c_assign_suboptimal': lpSum(v for (key, m), v in x.items() if data.d_availability.at[key, m] < 2),
+        'c_cnt_deviation': lpSum(l_off_target),
+        'c_cnt_limit': lpSum(l_over_limit),
+        'c_closeduty': lpSum(l_close) + lpSum(l_avoided),
+        'c_fill': lpSum(s.hi - lpSum(x[s.key, m] for m in s.can) for s in data.l_slot if s.hi > s.lo and not s.backup),
+    }
+    cost = lpSum(params[name] * part for name, part in dict_part.items()) \
+        + COST_FAR_OFF * params['c_cnt_deviation'] * lpSum(l_far_off) + COST_BACKUP_UNNEEDED * lpSum(l_excess)
+    prob.setObjective(cost)
+    return AssignModel(prob, x, dict_part, cost, dict_unfilled, dict_lacking, dict_close, l_lifted)
+
+
+def solve(data, params, solver):
+    """Build and solve the model. If the rules can't all be kept: first treat the doctors' limits as
+    a wish, then leave as few seats as possible unfilled. Returns the solved AssignModel, or None
+    if even that fails."""
+    model = build_assign_model(data, params)
     model.prob.solve(solver)
 
     # A per-member count limit that cannot be met is by far the most common cause of
     # infeasibility, and demoting it from a constraint to a penalty is almost always what the
     # operator wants -- so try that before the more drastic recovery below.
-    if LpStatus[model.prob.status] == 'Infeasible' and type_limit == 'hard':
-        print('  [WARNING] Infeasible with type_limit="hard". Retrying with "soft".')
-        type_limit = 'soft'
-        model = _build()
+    if LpStatus[model.prob.status] == 'Infeasible' and params['type_limit'] == 'hard':
+        print('  [注意] 回数の上限・下限を必ず守る（hard）設定では解がありません。「なるべく守る」（soft）でやり直します。')
+        params = {**params, 'type_limit': 'soft'}
+        model = build_assign_model(data, params)
         model.prob.solve(solver)
 
-    l_date_duty_unassignable = []
     if LpStatus[model.prob.status] == 'Infeasible':
-        # Elastic recovery: give every must-fill slot an "unassigned" binary and let the solver
-        # name the slots that cannot be filled, instead of searching for them by trial and error.
-        #
-        # This replaces a troubleshooting loop that re-solved the whole model once per candidate
-        # duty -- a random-subset reduction phase followed by a one-by-one phase, up to roughly
-        # len(date_duty) full solves of a ~10k-variable model. Besides the cost, that loop could
-        # finish holding a solution that did not correspond to the skip set it reported (the
-        # retained solution came from whichever iteration last solved, which also skipped duties
-        # later found to be assignable), and it raised NameError outright if no iteration ever
-        # solved.
-        #
-        # Two passes rather than one big-M penalty term: pass 1 minimises only the number of
-        # unfilled slots, pass 2 re-optimises the real objective subject to that minimum. That is
-        # exactly lexicographic, so no penalty weight has to be calibrated against the other
-        # objective terms -- and a big-M picked even slightly too small would silently drop
-        # duties that could in fact have been filled.
-        print('  [RECOVERY] Infeasible. Identifying the smallest set of duties that cannot be filled...')
-        model = _build(elastic=True)
-        v_unassigned = lpSum(list(model.dv_unassigned.values()))
-        model.prob.setObjective(v_unassigned)
+        # Let the solver name the seats that cannot be filled, instead of searching for them by
+        # trial and error. Two passes rather than one big-M penalty term: pass 1 minimises only
+        # what stays unfilled, pass 2 re-optimises the real objective subject to that minimum.
+        # That is exactly lexicographic, so no penalty weight has to be calibrated against the
+        # other objective terms -- and a big-M picked even slightly too small would silently drop
+        # duties that could in fact have been filled. As few seats as possible, and rather a
+        # back-up duty than the duty itself. A seat stays open for a qualified doctor rather than
+        # going to one who isn't.
+        print('  [注意] すべての枠を埋められません。埋められない枠が最も少なくなる割当を探します…')
+        model = build_assign_model(data, params, elastic=True)
+        n = len(model.dict_unfilled) + 1
+        v_unfilled = lpSum((n if s.backup else n + 1) * model.dict_unfilled[s.key] for s in data.l_slot) \
+            + (n + 2) * lpSum(model.dict_lacking.values())
+        model.prob.setObjective(v_unfilled)
         model.prob.solve(solver)
-        if LpStatus[model.prob.status] != 'Optimal':
-            print('  [ERROR] Still infeasible even with every duty slot allowed to go unfilled.')
-            print('          The cause lies outside the per-slot assignment constraints -- check')
-            print('          assign_manual.csv, the full-time-required slots, and the closeness')
-            print('          thresholds for a direct contradiction.')
-            return [None] * 8
-        n_unassignable = int(round(value(v_unassigned)))
-        # Pass 2: hold the number of unfilled slots at that minimum, optimise the real objective.
-        # addConstraint, not `+=`: AssignModel is a namedtuple, so `model.prob += ...` would be an
-        # assignment back into an immutable field rather than an in-place model update.
-        model.prob.addConstraint(v_unassigned <= n_unassignable)
-        model.prob.setObjective(model.objective)
-        model.prob.solve(solver)
-        l_date_duty_ordered = d_date_duty_noskip['date_duty'].tolist()
-        l_date_duty_unassignable = sorted([date_duty for date_duty, v in model.dv_unassigned.items()
-                                           if round(value(v) or 0) == 1],
-                                          key=l_date_duty_ordered.index)
-        # Folded into the skip list the same way the manually/automatically skipped duties are, so
-        # extract_assignment marks them 'skipped' rather than 'unnecessary'. Ordered against
-        # d_date_duty_noskip, not d_date_duty -- the latter has already had the originally-skipped
-        # duties removed from it, so they would drop straight back out of the list here.
-        set_skip = set(l_date_duty_skip) | set(l_date_duty_unassignable)
-        l_date_duty_skip = [date_duty for date_duty in l_date_duty_ordered if date_duty in set_skip]
-        print('  [RECOVERY] Unfillable duty[ies]:', l_date_duty_unassignable)
+        if LpStatus[model.prob.status] == 'Optimal':
+            n_unfilled = int(round(value(v_unfilled) or 0))
+            # addConstraint, not `+=`: AssignModel is a namedtuple, so `model.prob += ...` would be an
+            # assignment back into an immutable field rather than an in-place model update.
+            model.prob.addConstraint(v_unfilled <= n_unfilled)
+            model.prob.setObjective(model.cost)
+            model.prob.solve(solver)
+    if LpStatus[model.prob.status] != 'Optimal':
+        print('  [エラー] 割り当てられませんでした（{}）。固定した枠と「常勤の先生を必ず入れる枠」を確認してください。'.format(
+            LpStatus[model.prob.status]))
+        return None
+    warn_if_not_proven_optimal(model.prob, '割当')
+    return model
 
+
+###############################################################################
+# The whole step
+###############################################################################
+def extract_roster(model, rules, d_slot, l_slot, dict_open, year_plan, month_plan, l_member, qualified):
+    """The solved model as the month's roster: one row per doctor of each slot, and a row with the
+    status 'skipped' for each seat that should be filled but isn't ('unnecessary' if none should). A
+    seat is also left open for a doctor with a qualification the slot needs but hasn't got."""
+    dict_slot = {s.key: s for s in l_slot}
+    dict_taken = {key: [m for m in l_member if (key, m) in model.x and (value(model.x[key, m]) or 0) > 0.5] for key in dict_slot}
+    l_row = []
+    for _, row in d_slot.iterrows():
+        key, l_id = row['date_duty'], dict_taken.get(row['date_duty'], [])
+        if key not in dict_slot:
+            n_open = dict_open.get(key, 0)
+        else:
+            n_open = max(0, int(row['cnt_min']) - len(l_id))
+            if l_id:
+                n_lacking = max([n - sum(m in qualified[q] for m in l_id) for q, n in rules.duty[row['duty']]['need'].items()], default=0)
+                n_open = max(n_open, min(n_lacking, int(row['cnt_max']) - len(l_id)))
+            if dict_slot[key].backup:
+                l_main = [m for main in rules.duty[row['duty']]['backup_for'] for m in dict_taken.get('{}_{}'.format(row['date'], main), [])]
+                if not l_main or any(m in qualified[rules.duty[row['duty']]['backup_without']] for m in l_main):
+                    n_open = 0
+        l_seat = [(m, 'assigned') for m in l_id] + [(np.nan, 'skipped')] * n_open or [(np.nan, 'unnecessary')]
+        l_row += [(seat_key(key, n), year_plan, month_plan, row['date'], row['duty'], m, status) for n, (m, status) in enumerate(l_seat)]
+    return pd.DataFrame(l_row, columns=['date_duty', 'year', 'month', 'date', 'duty', 'id_member', 'status'])
+
+
+def extract_closeduty(model, rules, dict_thr, d_roster, d_member):
+    """The duties that ended up closer together than the rules prefer: id_member, name_jpn, date_duty."""
+    set_close = set()
+    for (key, date_start, m), v_close in model.dict_close.items():
+        if (value(v_close) or 0) > 0.5:
+            set_close |= {(m, date, duty) for date in range(date_start, date_start + dict_thr[key]['thr_soft'])
+                          for duty in rules.close[key]['duties']}
+    d = d_roster.loc[[(m, date, duty) in set_close for m, date, duty in zip(d_roster['id_member'], d_roster['date'], d_roster['duty'])]]
+    d = pd.merge(d[['id_member', 'date', 'date_duty']], d_member[['id_member', 'name_jpn']], on='id_member', how='left')
+    d['id_member'] = d['id_member'].astype(int)
+    return d.sort_values(['id_member', 'date'], kind='stable').reset_index(drop=True)[['id_member', 'name_jpn', 'date_duty']]
+
+
+def print_lifted(model, rules, dict_name, year_plan, month_plan):
+    """The rules build_assign_model didn't keep because of doctors fixed by hand."""
+    def label(key):
+        date, duty = split_date_duty(key)
+        day = datetime.date(year_plan, month_plan, 1) + datetime.timedelta(days=date - 1)
+        return rules.slot_label(day.month, '{}_{}'.format(day.day, duty))
+    dict_text = {}
+    for what, m, l_key in sorted(model.l_lifted, key=lambda lifted: (lifted[1] is None, split_date_duty(lifted[2][0])[0])):
+        dict_text.setdefault((dict_name.get(m, '全員'), what), []).append('と'.join(label(key) for key in l_key))
+    if dict_text:
+        print('  [注意] 固定した枠に合わせて、守らない決まりがあります:')
+    for (name, what), l_text in dict_text.items():
+        print('         {}：{}（{}）'.format(name, '、'.join(dict.fromkeys(l_text)), what))
+
+
+def _answer_caps(rules, d_info, l_member):
+    """{id_member: most duties this month} from the answers to questions that limit it."""
+    dict_cap = {}
+    for key, q in rules.questions.items():
+        if key not in d_info.columns:
+            continue
+        for m, answer in zip(d_info['id_member'], d_info[key]):
+            n = None if pd.isna(answer) else q['max_yes'] if answer in (True, 'True') else q['max_no']
+            if n is not None and m in l_member:
+                dict_cap[int(m)] = min(int(n), dict_cap.get(int(m), int(n)))
+    return dict_cap
+
+
+def optimize_count_and_assign(config, year_plan, month_plan, params):
+    """Run both stages and save the roster. params: see PARAMS_DEFAULT and rule_params (missing ones
+    are filled in). True if there is a result."""
+    services = get_services(config, SCOPE_DRIVE_FORMS)
+    dp = prep_drive_paths(config, services, year_plan, month_plan, prefix_dir='asgn')
+    rules = month_rules(dp)
+    params = {**PARAMS_DEFAULT, **rule_params(rules), **params}
+    for name, dict_rule in rule_params(rules).items():
+        params[name] = {key: params[name].get(key, v) for key, v in dict_rule.items()}
+    solver = make_solver(time_limit=params['time_limit'])
 
     ###############################################################################
-    # Result output
+    # What there is to assign, and who can do it
     ###############################################################################
-    print('[4/4] Extracting and saving results...')
+    print('[1/4] 名簿と回答を確認しています...')
+    d_member_all = read_member(services.drive, services.sheets, dp.id_config, year_plan, month_plan, rules)
+    d_member = active_members(d_member_all)
+    l_member = d_member['id_member'].tolist()
+    d_lim_hard, d_lim_soft = split_lim(d_member, rules)
+    d_score_past = past_score(dp, l_member, rules, year_plan, month_plan)
 
-    if str(LpStatus[model.prob.status]) == 'Optimal':
-        warn_if_not_proven_optimal(model.prob, 'member assignment')
-        print('  Done (losses: total=' + str(round(value(model.prob.objective), 2)) + ' = suboptimality '
-              + str(round(c_assign_suboptimal * value(model.v_assign_suboptimal), 2)) + ' + count deviation '
-              + str(round(c_cnt_deviation * value(model.v_cnt_deviation), 2)) + ' + count limit '
-              + str(round(c_cnt_limit * value(model.v_cnt_limit), 2)) + ' + close duty '
-              + str(round(c_closeduty * value(model.v_closeduty), 2)) + ')')
+    d_cal, d_slot = read_slots(dp, rules)
+    for text, staff in params['dict_staff'].items():
+        l_key, l_unknown = parse_slots([text], rules, d_slot['date_duty'].tolist())
+        if l_unknown:
+            print('  [注意] 「人数を変える枠」の次の指定は、どの枠にも当てはまりません: ' + text)
+        d_slot.loc[d_slot['date_duty'].isin(l_key), ['cnt_min', 'cnt_max']] = parse_staff(staff) or (0, 0)
+    d_availability_all = read_member_matrix_csv(services.drive, dp.id_month, 'availability.csv')
+    l_no_answer = [name for m, name in zip(l_member, d_member['name_jpn']) if m not in d_availability_all.columns]
+    if l_no_answer:
+        print('  [注意] 回答がないため、割り当てない先生: ' + '、'.join(l_no_answer))
+    # A slot or doctor with no answer recorded at all is treated as unavailable, the safe direction
+    d_availability = d_availability_all.reindex(index=d_slot['date_duty'], columns=l_member).fillna(0)
 
-        # Save Stage-1 (count optimization) outputs. Deferred to here -- once the whole
-        # two-stage solve has actually succeeded -- rather than saved right after Stage 1
-        # finished: a vestige of when count-optimization and assignment were separate,
-        # independently-run/saved steps. A Stage 2 failure used to still leave these on Drive
-        # despite the run failing overall; now every write this function makes lands together in
-        # one place. id_member is kept as an explicit column (never as the CSV's own row index --
-        # see script/helper.py::prep_member2 for the same convention); in-memory shapes above are
-        # unchanged.
-        for id_folder in dp.l_id_write:
-            write_csv(services.drive, id_folder, 'lim_exact.csv', d_lim_exact.rename_axis('id_member').reset_index(), index=False)
-            write_csv(services.drive, id_folder, 'score_current_plan.csv', d_score_current.rename_axis('id_member').reset_index(), index=False)
-            write_csv(services.drive, id_folder, 'score_total_plan.csv', d_score_total.rename_axis('id_member').reset_index(), index=False)
+    # Who leads each day: their team stays out of that day's duty
+    dict_leader = {}
+    if rules.leader:
+        l_date = d_slot.loc[d_slot['duty'] == rules.leader['duty'], 'date'].tolist()
+        dict_leader = read_leaders(services.sheets, load_drive_config(services.drive, dp.id_config), rules,
+                                   year_plan, month_plan, l_date, d_member)
+        print_leaders(dict_leader, rules, year_plan, month_plan)
 
-        # Extract data
-        d_assign_date_duty =\
-            extract_assignment(dp, year_plan, month_plan, model.dv_assign, d_date_duty_noskip, l_date_duty_skip)
+    l_slot, dict_open, qualified = prep_slots(rules, d_slot, d_member, d_availability, read_manual_assign(services.drive, dp.id_month),
+                                              params, dict_leader, month_plan)
+    if not l_slot:
+        print('  [エラー] 割り当てられる枠がありません。')
+        return False
 
-        d_assign, d_assign_date_print, d_assign_member, d_deviation, d_deviation_summary, d_score_current, d_score_total, d_score_print =\
-            convert_assignment(dp, d_assign_date_duty, d_availability_noskip,
-                           d_member, d_date_duty, d_cal, dict_score_duty, d_lim_exact, d_lim_hard)
+    ###############################################################################
+    # Stage 1: how many each
+    ###############################################################################
+    print('[2/4] 1人あたりの回数を決めています...')
+    n_day = calendar.monthrange(year_plan, month_plan)[1]
+    l_link = link_slots(rules, l_slot, n_day, month_plan, qualified)
+    doctors = Doctors(l_member, reachable_limits(d_lim_hard, l_slot, rules, d_member), d_lim_soft, score_groups(d_member, rules),
+                      d_score_past, qualified)
+    d_target, d_score_current, d_score_total, l_loss = plan_counts(
+        l_slot, l_link, doctors, rules, params['dict_c_diff_score_current'], params['dict_c_diff_score_total'], params['time_limit'])
+    print('  完了（点数の偏り: ' + ' ＋ '.join('{:.3g}'.format(loss) for loss in l_loss) + '）')
 
-        d_closeduty = extract_closeduty(dp, model.dict_dv_closeduty, d_assign_date_duty, d_member, dict_closeduty)
+    ###############################################################################
+    # Stage 2: who takes what
+    ###############################################################################
+    print('[3/4] 担当を割り当てています...')
+    l_fulltime, l_unknown = parse_slots(params['l_date_duty_fulltime'], rules, d_slot['date_duty'].tolist())
+    if l_unknown:
+        print('  [注意] 「常勤の先生を必ず入れる枠」の次の指定は、どの枠にも当てはまりません: ' + '、'.join(l_unknown))
+    set_fulltime = {m for m, title in zip(l_member, d_member['title_short']) if rules.title.get(title, {}).get('fulltime')}
+    data = AssignData(rules, l_slot, l_link, doctors, d_target, d_availability, set_fulltime, l_fulltime,
+                      _answer_caps(rules, read_csv(services.drive, dp.id_month, 'info.csv'), l_member),
+                      prep_assign_previous(dp, year_plan, month_plan), params['dict_closeduty_thresholds'], n_day)
+    model = solve(data, params, solver)
+    if model is None:
+        return False
+    dict_cost = {name: params[name] * (value(part) or 0) for name, part in model.dict_part.items()}
+    print('  完了（評価: 合計 {:.3g} ＝ 「可」への割当 {:.2g} ＋ 目標回数とのずれ {:.3g} ＋ 上限・下限の超過 {:.3g} ＋ 近い担当 {:.2g} ＋ 空けた枠 {:.3g}）'.format(
+        value(model.cost) or 0, *dict_cost.values()))
+    for text, dict_v in (('埋められなかった枠', model.dict_unfilled), ('必要な資格の先生、常勤の先生を入れられなかった枠', model.dict_lacking)):
+        l_key = [key for key, v in dict_v.items() if round(value(v) or 0)]
+        if l_key:
+            print('  [注意] {}: {}'.format(text, '、'.join(rules.slot_label(month_plan, key) for key in l_key)))
+    print_lifted(model, rules, dict(zip(l_member, d_member['name_jpn'])), year_plan, month_plan)
 
-        print()
-        print('Deviation from target:')
-        print(d_deviation_summary.to_string(index=False) if len(d_deviation_summary) > 0 else '  (none)')
-        print()
-        print('Close duties:')
-        print(d_closeduty.to_string(index=False) if len(d_closeduty) > 0 else '  (none)')
-        print()
-        print('Candidate replacement:')
-        print_candidate_replacement(services.drive, dp.id_month, dict_class_duty, d_deviation_summary, d_assign_date_duty, d_assign_member, d_closeduty)
-        print()
-        mark_progress(services.drive, dp.id_month, 'assigned')
-        publish_swap(services, dp, year_plan, month_plan)  # only if swap requests are already open
-        print('Done')
-
-        return d_assign, d_assign_date_print, d_assign_member, d_deviation, d_score_print, d_closeduty, d_deviation_summary, d_assign_date_duty
-    else:
-        print('  [ERROR] Failed to solve (' + str(LpStatus[model.prob.status]) + ')')
-
-        return [None] * 8
+    ###############################################################################
+    # Save
+    ###############################################################################
+    print('[4/4] 結果を保存しています...')
+    # Everything a run writes lands together here, once both stages have succeeded. id_member is an
+    # explicit column (never the CSV's own row index).
+    d_roster = extract_roster(model, rules, d_slot, l_slot, dict_open, year_plan, month_plan, l_member, qualified)
+    d_closeduty = extract_closeduty(model, rules, params['dict_closeduty_thresholds'], d_roster, d_member)
+    d_group = d_member[['id_member'] + ['grp_' + axis for axis in rules.axes]].rename(columns=lambda c: c[4:] if c.startswith('grp_') else c)
+    for id_folder in dp.l_id_write:
+        for name, d in [('member', d_member_all), ('score_past', d_score_past), ('lim_hard', d_lim_hard), ('lim_soft', d_lim_soft),
+                        ('grp_score', d_group), ('lim_exact', d_target), ('score_current_plan', d_score_current),
+                        ('score_total_plan', d_score_total), ('closeduty', d_closeduty)]:
+            d = d if 'id_member' in d.columns else d.rename_axis('id_member').reset_index()
+            write_csv(services.drive, id_folder, name + '.csv', d, index=False)
+        write_json(services.drive, id_folder, FILENAME_PARAMS, {**params, 'base': rule_params(rules)})
+    d_deviation = save_results(dp, rules, d_roster, d_slot, d_cal, d_member, d_availability_all, d_target, d_lim_hard, d_score_past)
+    print_candidates(rules, d_roster, d_slot, d_member, d_availability, d_deviation, d_closeduty, month_plan)
+    mark_progress(services.drive, dp.id_month, 'assigned')
+    publish_swap(services, dp, year_plan, month_plan)  # only if swap requests are already open
+    print('完了しました。')
+    return True

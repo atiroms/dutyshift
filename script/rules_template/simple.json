@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "template": {
+    "label": "日直1名・当直1名",
+    "note": "土日祝の日直と毎日の当直を1名ずつ。どの職名も同じ条件。いちばん単純な形です。"
+  },
+  "general": {"title": "○○科　日当直", "location": "○○病院"},
+  "duties": [
+    {"key": "day", "name": "日直", "short": "日直", "start": "08:30", "end": "17:15",
+     "staff": {"土": "1", "日": "1", "祝": "1"}, "weekly": ["日中"]},
+    {"key": "night", "name": "当直", "short": "当直", "start": "17:15", "end": "32:30",
+     "staff": {"月": "1", "火": "1", "水": "1", "木": "1", "金": "1", "土": "1", "日": "1", "祝": "1"}, "weekly": ["夜"]}
+  ],
+  "qualifications": [],
+  "questions": [],
+  "titles": [
+    {"key": "doctor", "section": "医師", "duties": ["day", "night"], "fulltime": true}
+  ],
+  "classes": [
+    {"key": "total", "name": "合計", "duties": ["day", "night"]},
+    {"key": "holiday", "name": "土日祝", "duties": ["day", "night:hd"]}
+  ],
+  "axes": [
+    {"key": "total", "name": "合計", "weights": {"day": 1, "night": 1}, "weight_month": 0.001, "weight_total": 0.01},
+    {"key": "holiday", "name": "土日祝", "weights": {"day": 1, "night:hd": 1}, "weight_month": 0.001, "weight_total": 0.01}
+  ],
+  "overlap": [],
+  "close": [
+    {"key": "all", "name": "日当直", "duties": ["day", "night"], "forbid_days": 3, "avoid_days": 5}
+  ],
+  "leader": null,
+  "weekly_slots": ["日中", "夜"],
+  "sheet": [
+    {"name": "日直", "duties": ["day"], "width": 110},
+    {"name": "当直", "duties": ["night"], "width": 110}
+  ]
+}

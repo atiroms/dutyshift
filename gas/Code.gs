@@ -10,9 +10,11 @@
  *                                 it covers. The newest month is open until "Collect" closes it
  *                                 (closed_at); earlier ones are read-only.
  *   result/<yyyy>/<mm>/webform.json
- *                                 written by Python: that month's dates/duties and sections,
- *                                 and each doctor's starting answer (the slots their weekly
- *                                 schedule rules out start as 不可, the rest as 可).
+ *                                 written by Python from the department's rules
+ *                                 (script/rules.py): that month's dates/duties, the sections with
+ *                                 their duties and yes/no questions, and each doctor's starting
+ *                                 answer (the slots their weekly schedule rules out start as 不可,
+ *                                 the rest as 可).
  *   result/<yyyy>/<mm>/webform_response/<id_member>.json
  *                                 written here on every submission (latest answer only), plus
  *                                 one timestamped copy per submission in .../history/.
@@ -39,6 +41,7 @@
  * 交代候補.
  */
 
+const PAGE_NAME = '当直希望調査';  // on error pages; a doctor's page takes its name from the month's data
 const ROOT_FOLDER_NAME = 'dutyshift';
 const SPEC_FILENAME = 'webform.json';
 const INDEX_FILENAME = 'webform_index.json';
@@ -48,8 +51,8 @@ const SWAP_FILENAME = 'swap.json';
 const SWAP_REQUEST_FOLDER_NAME = 'swap_request';
 const MAX_COMMENT_LENGTH = 500;
 const MAX_REQUEST_LENGTH = 2000;
-// Optional Script Property: the dutyshift folder's Drive id, if it isn't a top-level
-// "dutyshift" folder in My Drive.
+// Optional Script Property: the data folder's Drive id, if it isn't a top-level "dutyshift"
+// folder in My Drive (config.local.json's "root_folder" on the Python side).
 const PROP_ROOT_FOLDER_ID = 'DUTYSHIFT_FOLDER_ID';
 
 
@@ -235,8 +238,8 @@ function loadContext_(token, ym) {
     throw userError_('URL が正しくありません。お送りしたメールのリンクから開いてください。');
   }
   const root = getRootFolder_();
-  const configIt = root.getFoldersByName('config');
-  const index = configIt.hasNext() ? readJson_(configIt.next(), INDEX_FILENAME) : null;
+  const config = first_(root.getFoldersByName('config'));
+  const index = config && readJson_(config, INDEX_FILENAME);
   const member = index && (index.members || []).filter(function (m) { return m.token === token; })[0];
   if (!member) {
     throw userError_('URL が正しくないか、無効になっています。お送りしたメールのリンクから開いてください。');
@@ -268,14 +271,24 @@ function loadContext_(token, ym) {
       unavailable: specMember.unavailable || [],
     },
     section: spec.sections[specMember.section],
-    // The doctor's own duties: the section's, plus ECT for its candidates. Months published
-    // before the survey asked about ECT list none on the member.
+    // The doctor's own duties: also those their qualifications let them take (ECT当番). Months
+    // published before the survey asked about these list none on the member.
     duties: specMember.duties || spec.sections[specMember.section].duties,
   };
 }
 
+/** The yes/no questions of a section: [{key, label, yes, no}]. Months published before the
+ * questions were part of the department's rules only say which of these two they ask. */
+function questions_(section) {
+  return section.questions || [
+    { key: 'designation', label: '指定医の有無', yes: '指定医', no: '非指定医' },
+    { key: 'assign_twice', label: '月2回のご担当', yes: '可', no: '不可' },
+  ].filter(function (q) { return section['ask_' + q.key]; });
+}
+
 /** Everything one doctor's page needs, and nothing about anyone else beyond what a swap of their
- * own slots needs (buildSwap_). */
+ * own slots needs (buildSwap_). The page may be older than this script (a copy still open, or not
+ * rebuilt yet); such a one goes by ask_designation and ask_assign_twice. */
 function buildPayload_(ctx) {
   const spec = ctx.spec;
   const section = ctx.section;
@@ -297,12 +310,14 @@ function buildPayload_(ctx) {
     year: spec.year,
     month: spec.month,
     title: spec.title,
+    survey_name: spec.survey_name || null,
     deadline: spec.deadline,
     name: ctx.member.name,
     duties: ctx.duties,
     duty_labels: dutyLabels,
     duty_short: dutyShort,
     initial_unavailable: ctx.member.unavailable,
+    questions: questions_(section),
     ask_designation: !!section.ask_designation,
     ask_assign_twice: !!section.ask_assign_twice,
     days: spec.days.map(function (day) {
@@ -325,29 +340,36 @@ function readSwap_(ctx) {
   if (!ctx.swapOpen) return null;
   const spec = readJson_(ctx.monthFolder, SWAP_FILENAME);
   if (!spec) return null;
-  const it = ctx.monthFolder.getFoldersByName(SWAP_REQUEST_FOLDER_NAME);
-  const record = it.hasNext() ? readJson_(it.next(), String(ctx.member.id_member) + '.json') : null;
+  const folder = first_(ctx.monthFolder.getFoldersByName(SWAP_REQUEST_FOLDER_NAME));
+  const record = folder && readJson_(folder, String(ctx.member.id_member) + '.json');
   return buildSwap_(ctx, spec, (record && record.requests) || {});
 }
 
-/** {slots: this doctor's own slots with the doctors who could take each and their pending
- * request if any, applied: their requests the roster already reflects}. */
+/** {slots: this doctor's own slots with the doctors who could take each, what giving it to them
+ * would bring about (warn: its kind, text: in words) and their pending request if any, applied:
+ * their requests the roster already reflects}. */
 function buildSwap_(ctx, spec, requests) {
   const names = memberNames_(spec);
   const slots = [];
   Object.keys(spec.slots).forEach(function (key) {
     const slot = spec.slots[key];
     if (!isOwn_(ctx, slot)) return;
-    const named = function (o) { return { id: o.id, name: names[o.id], group: o.group, warn: o.warn || null }; };
+    const texts = slot.warn_text || [];
+    const named = function (o) {
+      return { id: o.id, name: names[o.id], group: o.group, warn: o.warn || null, text: texts[o.text] || null };
+    };
     slots.push({
       slot: key,
       label: slot.label,
       duty: key.split('_')[1],
       main_label: slot.main_label || null,
       oc_label: slot.oc_label || null,
+      qual_label: slot.qual_label || null,
+      sub_label: slot.sub_label || null,
       options: slot.options.map(named),
       can_clear: !!slot.can_clear,
       warn_clear: slot.warn_clear || null,
+      text_clear: texts[slot.text_clear] || null,
       oc_options: slot.oc_options ? slot.oc_options.map(named) : null,
       request: hasOwn_(requests, key) && isPending_(ctx, spec, key, requests[key]) ? requests[key] : null,
     });
@@ -384,14 +406,14 @@ function hasOwn_(obj, key) {
 }
 
 function readPrevious_(ctx) {
-  const it = ctx.monthFolder.getFoldersByName(RESPONSE_FOLDER_NAME);
-  if (!it.hasNext()) return null;
-  const prev = readJson_(it.next(), String(ctx.member.id_member) + '.json');
+  const folder = first_(ctx.monthFolder.getFoldersByName(RESPONSE_FOLDER_NAME));
+  const prev = folder && readJson_(folder, String(ctx.member.id_member) + '.json');
   if (!prev) return null;
   return {
     submitted_at: prev.submitted_at,
     availability: prev.availability || {},
     overridden: prev.overridden || [],
+    answers: prev.answers || { designation: prev.designation, assign_twice: prev.assign_twice },
     designation: prev.designation,
     assign_twice: prev.assign_twice,
     request: prev.request || '',
@@ -408,7 +430,6 @@ function isCode_(v) {
 /** Re-checks everything the page already checks: the page is not trusted. */
 function validateAnswer_(ctx, answer) {
   if (!answer || typeof answer !== 'object') throw userError_('回答の形式が正しくありません。');
-  const section = ctx.section;
   const asked = {};
   ctx.duties.forEach(function (d) { asked[d] = true; });
 
@@ -430,22 +451,20 @@ function validateAnswer_(ctx, answer) {
   const overridden = (Array.isArray(answer.overridden) ? answer.overridden : [])
     .filter(function (key) { return Object.prototype.hasOwnProperty.call(availability, key); });
 
-  let designation = null;
-  if (section.ask_designation) {
-    if (typeof answer.designation !== 'boolean') throw userError_('指定医の有無を選択してください。');
-    designation = answer.designation;
-  }
-  let assignTwice = null;
-  if (section.ask_assign_twice) {
-    if (typeof answer.assign_twice !== 'boolean') throw userError_('月2回ご担当の可否を選択してください。');
-    assignTwice = answer.assign_twice;
-  }
+  const answers = {};
+  questions_(ctx.section).forEach(function (q) {
+    // A page older than "answers" sends the two questions it knows by themselves.
+    const value = answer.answers ? answer.answers[q.key] : answer[q.key];
+    if (typeof value !== 'boolean') throw userError_('「' + q.label + '」を選択してください。');
+    answers[q.key] = value;
+  });
 
   return {
     availability: availability,
     overridden: overridden,
-    designation: designation,
-    assign_twice: assignTwice,
+    answers: answers,
+    designation: hasOwn_(answers, 'designation') ? answers.designation : null,
+    assign_twice: hasOwn_(answers, 'assign_twice') ? answers.assign_twice : null,
     request: String(answer.request || '').trim().slice(0, MAX_REQUEST_LENGTH),
   };
 }
@@ -473,7 +492,7 @@ function validateSwap_(ctx, spec, request) {
   let ocTo = null;
   if (request.oc_to !== null && request.oc_to !== undefined && option && option.warn === 'oc_needed') {
     if (!(slot.oc_options || []).some(function (o) { return o.id === request.oc_to; })) {
-      throw userError_('オンコールの担当者を選択し直してください。');
+      throw userError_(slot.oc_label + 'の担当者を選択し直してください。');
     }
     ocTo = request.oc_to;
   }
@@ -493,12 +512,23 @@ function validateSwap_(ctx, spec, request) {
 
 /* ---------------------------------------------------------------- Drive */
 
+/** The first of DriveApp's results that isn't in the trash, or null. Google doesn't say whether it
+ * lists those too; if it does, a file deleted by hand, or a month deleted and made anew (e.g.
+ * after a trial run), would be read from and written to there. */
+function first_(it) {
+  while (it.hasNext()) {
+    const item = it.next();
+    if (!item.isTrashed()) return item;
+  }
+  return null;
+}
+
 function getRootFolder_() {
   const id = PropertiesService.getScriptProperties().getProperty(PROP_ROOT_FOLDER_ID);
   if (id) return DriveApp.getFolderById(id);
-  const it = DriveApp.getRootFolder().getFoldersByName(ROOT_FOLDER_NAME);
-  if (!it.hasNext()) throw new Error('Folder "' + ROOT_FOLDER_NAME + '" not found in My Drive');
-  return it.next();
+  const folder = first_(DriveApp.getRootFolder().getFoldersByName(ROOT_FOLDER_NAME));
+  if (!folder) throw new Error('Folder "' + ROOT_FOLDER_NAME + '" not found in My Drive');
+  return folder;
 }
 
 /** dutyshift/result/<yyyy>/<mm>, or null. The folder id is cached for 6 hours. */
@@ -508,36 +538,35 @@ function getMonthFolder_(ym) {
   const cached = cache.get(key);
   if (cached) {
     try {
-      return DriveApp.getFolderById(cached);
+      const known = DriveApp.getFolderById(cached);
+      if (!known.isTrashed()) return known;
     } catch (err) {
-      cache.remove(key);
+      // no longer there at all
     }
+    cache.remove(key);
   }
   let folder = getRootFolder_();
   const path = ['result', ym.slice(0, 4), ym.slice(4, 6)];
   for (let i = 0; i < path.length; i++) {
-    const it = folder.getFoldersByName(path[i]);
-    if (!it.hasNext()) return null;
-    folder = it.next();
+    folder = first_(folder.getFoldersByName(path[i]));
+    if (!folder) return null;
   }
   cache.put(key, folder.getId(), 21600);
   return folder;
 }
 
 function getOrCreateFolder_(parent, name) {
-  const it = parent.getFoldersByName(name);
-  return it.hasNext() ? it.next() : parent.createFolder(name);
+  return first_(parent.getFoldersByName(name)) || parent.createFolder(name);
 }
 
 function readJson_(folder, name) {
-  const it = folder.getFilesByName(name);
-  if (!it.hasNext()) return null;
-  return JSON.parse(it.next().getBlob().getDataAsString('UTF-8'));
+  const file = first_(folder.getFilesByName(name));
+  return file && JSON.parse(file.getBlob().getDataAsString('UTF-8'));
 }
 
 function writeFile_(folder, name, content) {
-  const it = folder.getFilesByName(name);
-  if (it.hasNext()) it.next().setContent(content);
+  const file = first_(folder.getFilesByName(name));
+  if (file) file.setContent(content);
   else folder.createFile(name, content, MimeType.PLAIN_TEXT);
 }
 
@@ -566,9 +595,9 @@ function errorPage_(err) {
     + 'color:#1f2937;background:#f5f6f8;margin:0;padding:48px 20px;}'
     + '.box{max-width:480px;margin:0 auto;background:#fff;border-radius:12px;padding:28px;'
     + 'box-shadow:0 1px 3px rgba(0,0,0,.08);line-height:1.7;}</style></head><body>'
-    + '<div class="box"><h1 style="font-size:18px;margin:0 0 12px;">当直希望調査</h1><p>'
+    + '<div class="box"><h1 style="font-size:18px;margin:0 0 12px;">' + escapeHtml_(PAGE_NAME) + '</h1><p>'
     + escapeHtml_(message) + '</p></div></body></html>';
   return HtmlService.createHtmlOutput(html)
-    .setTitle('当直希望調査')
+    .setTitle(PAGE_NAME)
     .addMetaTag('viewport', 'width=device-width, initial-scale=1');
 }

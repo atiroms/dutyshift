@@ -10,20 +10,21 @@ The same page also takes swap requests once the roster is out: see script/swap.p
   every doctor's permanent access token, and every month published so far with the id_member's
   it covers. The newest month in it is the one open for answers; earlier months are read-only.
 - dutyshift/result/<year>/<month>/webform.json -- written here by "Ask" (publish_webform):
-  everything needed to render that month's page -- its dates and duties, the per-section duty
-  sets (script/parameter.py::l_form_section, the same sections the Google Form uses), which
-  section and duties each doctor answers (ect_subleader doctors get ECT on top of their
-  section's), and each doctor's starting answer: every slot their weekly
-  schedule rules out is pre-set to 不可, everything else to 可 (see "Weekly schedule" below).
+  everything needed to render that month's page -- its dates and duties, the sections with their
+  duties and questions (the department's rules, script/rules.py; the same sections the Google
+  Form uses), which section and duties each doctor answers (the duties their title takes, less
+  those for which they lack a qualification), and each doctor's starting answer: every slot their
+  weekly schedule rules out is pre-set to 不可, everything else to 可 (see "Weekly schedule" below).
 - dutyshift/result/<year>/<month>/webform_response/<id_member>.json -- written by the web app on
   every submission (latest only; webform_response/history/ keeps every submission), read here
   by "Collect" (read_webform_responses).
 
 Weekly schedule: the "weekly" tab of dutyshift/config/member (the roster Google Sheet), kept by
-the admin -- one row per doctor (id_member, 氏名, 職名, then 月AM, 月PM, 月当直, ..., 日当直).
-A cell is blank (available), "×" (unavailable every week), or "×第1,3" (unavailable on the 1st
-and 3rd such weekday of the month only). Weekday holidays ignore it. Doctors don't see it; they
-only see, and correct, the calendar it pre-fills.
+the admin -- one row per doctor (id_member, 氏名, 職名, then one column per weekday and slot of
+the rules' weekly_slots: 月AM, 月PM, 月当直, ..., 日当直). Which of a day's slots a duty needs free
+is the duty's `weekly`. A cell is blank (available), "×" (unavailable every week), or "×第1,3"
+(unavailable on the 1st and 3rd such weekday of the month only). Holidays that aren't off every
+week ignore it. Doctors don't see it; they only see, and correct, the calendar it pre-fills.
 
 A doctor's URL is <url_page>?t=<token>: url_page is the static answer page (gas/build_page.py,
 hosted on GitHub Pages) that calls the web app as a JSON API; without url_page in
@@ -36,15 +37,13 @@ import base64, datetime, re, secrets
 from email.mime.text import MIMEText
 import numpy as np, pandas as pd
 
-from script.helper import duty_order, duty_jpn_labels, load_email_template
-from script.parameter import (
-    dict_duty_info, dict_title_duty, l_form_section, l_title_ask_designation, l_title_ask_assign_twice,
-    str_email_button_html,
-)
+from script.helper import load_email_template, active_members, cell_text
+from script.parameter import str_email_button_html, dict_jpnday
 from script.drive_io import (
     read_json, write_json, write_csv, check_gdrive_folder, list_folder_files, read_json_by_id,
     read_gsheet, list_gsheet_tabs,
 )
+from script.rules import HOLIDAY, PICKED, parse_staff
 
 FILENAME_WEBFORM = 'webform.json'
 FILENAME_INDEX = 'webform_index.json'
@@ -52,11 +51,6 @@ NAME_RESPONSE_FOLDER = 'webform_response'
 VERSION_WEBFORM = 1
 
 WEEKLY_TAB = 'weekly'
-WEEKLY_DOW = ['月', '火', '水', '木', '金', '土', '日']
-WEEKLY_SLOTS = ['AM', 'PM', '当直']
-# Which weekly-schedule slots a duty needs free: a holiday 日直 spans both AM and PM.
-DICT_DUTY_SLOTS = {'ect': ['AM'], 'am': ['AM'], 'pm': ['PM'], 'day': ['AM', 'PM'], 'ocday': ['AM', 'PM'],
-                   'night': ['当直'], 'emnight': ['当直'], 'ocnight': ['当直']}
 
 
 def norm_id_member(id_member):
@@ -79,9 +73,9 @@ def survey_base_url(dict_config):
     calls it without cookies instead, so it doesn't."""
     url = dict_config.get('url_page') or dict_config.get('url_webapp')
     if not url:
-        raise KeyError(
-            "dutyshift/config/config.json has no 'url_webapp' -- deploy the web app in gas/ "
-            "(see gas/README.md) and put its /exec URL there.")
+        raise RuntimeError(
+            'Drive の config/config.json に url_webapp がありません。Web アプリを公開し（gas/README.md を参照）、'
+            'その URL（…/exec）を書いてください。')
     return url
 
 
@@ -93,49 +87,66 @@ def parse_weekly_cell(value):
     """One weekly-schedule cell -> None (available), 'all' (unavailable every week), or a
     frozenset of week-of-month numbers (1 = the month's first such weekday). Raises ValueError
     on anything else, so a typo can't silently turn into "available"."""
-    text = re.sub(r'\s', '', str(value if value is not None else ''))
+    text = re.sub(r'\s', '', cell_text(value))
     if text in ('', '可', '○'):
         return None
-    match = re.fullmatch(r'[×xX✕✖](?:第([0-9,，、・]+)週?)?', text)
+    match = re.fullmatch(r'[×xX✕✖](?:第([0-9,、・]+)週?)?', text)
     if not match:
-        raise ValueError(f'unrecognized weekly-schedule cell {value!r} (use blank, "×" or "×第1,3")')
+        raise ValueError('「{}」は読めません（空欄、×、×第1,3 のいずれかで書いてください）'.format(value))
     if not match.group(1):
         return 'all'
-    set_week = frozenset(int(w) for w in re.split(r'[,，、・]', match.group(1)) if w)
+    set_week = frozenset(int(w) for w in re.split(r'[,、・]', match.group(1)) if w)
     if not set_week or not set_week <= {1, 2, 3, 4, 5}:
-        raise ValueError(f'weekly-schedule cell {value!r}: weeks must be 1-5')
+        raise ValueError('「{}」は読めません（第何週かは 1〜5 で書いてください）'.format(value))
     return set_week
 
 
-def read_weekly_schedule(service_sheets, service_drive, id_config):
-    """The admin's weekly schedule ("weekly" tab of config/member) as {id_member: {(wday, slot):
-    'all' | frozenset(weeks)}} -- only unavailable slots are present. Returns None if the tab
-    doesn't exist. Raises ValueError (naming the doctor and column) on an unparseable cell."""
+def weekly_columns(rules):
+    """The weekly tab's columns the rules make use of: a duty's `weekly` slots, on the weekdays
+    it may be held."""
+    l_col = []
+    for wday, dow in dict_jpnday.items():
+        set_slot = {slot for d in rules.duty.values() if parse_staff(d['staff'][dow]) or parse_staff(d['staff'][PICKED]) for slot in d['weekly']}
+        l_col += [dow + slot for slot in rules.weekly_slots if slot in set_slot]
+    return l_col
+
+
+def read_weekly_schedule(service_sheets, service_drive, id_config, rules):
+    """The admin's weekly schedule ("weekly" tab of config/member): (dict_weekly, l_missing).
+    dict_weekly: {id_member: {(wday, slot): 'all' | frozenset(weeks)}} -- only unavailable slots
+    are present; None if the tab doesn't exist. l_missing: the columns the rules use that the tab
+    doesn't have (available for everybody). Raises ValueError (naming the doctor and column) on an
+    unparseable cell."""
     if WEEKLY_TAB not in list_gsheet_tabs(service_sheets, service_drive, id_config, 'member'):
-        return None
+        return None, []
     d_weekly = read_gsheet(service_sheets, service_drive, id_config, 'member', WEEKLY_TAB, header=0)
+    d_weekly.columns = [cell_text(col) for col in d_weekly.columns]
+    d_weekly = d_weekly.loc[:, ~d_weekly.columns.duplicated()]
+    if 'id_member' not in d_weekly.columns:
+        raise ValueError('weekly タブの 1 行目に id_member の列がありません')
     dict_weekly = {}
     for _, row in d_weekly.iterrows():
-        if row.get('id_member') in (None, ''):
+        if cell_text(row['id_member']) == '':
             continue
         id_member = norm_id_member(row['id_member'])
         dict_slot = {}
-        for wday, dow in enumerate(WEEKLY_DOW):
-            for slot in WEEKLY_SLOTS:
+        for wday, dow in dict_jpnday.items():
+            for slot in rules.weekly_slots:
                 col = dow + slot
                 try:
                     cond = parse_weekly_cell(row.get(col))
                 except ValueError as err:
-                    raise ValueError(f'weekly tab, {row.get("氏名", id_member)} {col}: {err}') from None
+                    raise ValueError('weekly タブの {} の {}: {}'.format(row.get('氏名', id_member), col, err)) from None
                 if cond is not None:
                     dict_slot[(wday, slot)] = cond
         dict_weekly[id_member] = dict_slot
-    return dict_weekly
+    return dict_weekly, [col for col in weekly_columns(rules) if col not in d_weekly.columns]
 
 
-def initial_unavailable(dict_slot, l_day, l_duty):
+def initial_unavailable(rules, dict_slot, l_day, l_duty):
     """date_duty keys (among l_day's dates and l_duty's duties) that dict_slot -- one doctor's
-    read_weekly_schedule entry -- rules out. Weekday holidays are never ruled out."""
+    read_weekly_schedule entry -- rules out. Nothing is ruled out on a holiday that isn't off
+    every week."""
     set_duty = set(l_duty)
     l_key = []
     for day in l_day:
@@ -145,7 +156,7 @@ def initial_unavailable(dict_slot, l_day, l_duty):
         for duty in day['duties']:
             if duty not in set_duty:
                 continue
-            for slot in DICT_DUTY_SLOTS[duty]:
+            for slot in rules.duty[duty]['weekly']:
                 cond = dict_slot.get((day['wday'], slot))
                 if cond == 'all' or (cond and nth in cond):
                     l_key.append(f"{day['date']}_{duty}")
@@ -158,83 +169,75 @@ def read_webform_spec(service_drive, id_month):
     return read_json(service_drive, id_month, FILENAME_WEBFORM, default=None)
 
 
-def build_webform_spec(year_plan, month_plan, d_cal, d_cal_duty, d_member, str_deadline, dict_weekly=None):
+def build_webform_spec(rules, year_plan, month_plan, d_cal, d_cal_duty, d_member, str_deadline, dict_weekly=None):
     """Build webform.json's content. dict_weekly is read_weekly_schedule's result (None: no
-    weekly tab -- every doctor starts all-可). Returns (spec, l_title_unmapped,
-    l_name_no_schedule) -- l_title_unmapped lists active doctors' title_short values no
-    l_form_section entry covers (those doctors get no URL, same as they'd be missing from the
-    Google Form's name dropdown); l_name_no_schedule the doctors with no weekly-tab row."""
-    dict_order = duty_order(dict_duty_info)
-    dict_jpn = duty_jpn_labels(dict_duty_info, include_ect=True)
-    dict_short = dict(zip(dict_duty_info['duty'], dict_duty_info['duty_short']))
-
-    def sort_duty(l_duty):
-        return sorted(l_duty, key=lambda duty: dict_order[duty])
-
+    weekly tab -- every doctor starts all-可). Returns (spec, l_title_unmapped, l_name_no_duty,
+    l_name_no_schedule): active doctors' titles the rules don't know, and doctors without any duty
+    to take this month -- neither get a page -- and the doctors with no weekly-tab row."""
     l_day = []
     for _, row in d_cal.iterrows():
-        date = int(row['date'])
-        d_dd = d_cal_duty.loc[d_cal_duty['date'] == date, :]
+        date, wday = int(row['date']), int(row['wday'])
         l_day.append({
             'date': date,
-            'wday': int(row['wday']),
+            'wday': wday,
             'holiday': bool(row['holiday']),
-            # A weekday holiday: the weekly schedule doesn't apply, so it starts all-可 (the
-            # Google Form asks these by hand, in its required "祝日" grid).
-            'holiday_wday': bool(row['holiday']) and int(row['wday']) <= 4,
+            # A holiday that isn't off every week: the weekly schedule doesn't apply, so it starts
+            # all-可 (the Google Form asks these by hand, in its required "祝日" grid).
+            'holiday_wday': rules.day_kind(wday, row['holiday']) == HOLIDAY,
             'label': row['title_date'],
-            'duties': sort_duty(d_dd['duty'].tolist()),
+            'duties': rules.sort_duties(d_cal_duty.loc[d_cal_duty['date'] == date, 'duty'].tolist()),
         })
 
+    # Duties without any slot this month are left out throughout
+    set_held = set(d_cal_duty['duty'])
     l_section = []
-    dict_section_title = {}
-    for idx, (str_section, l_title_section) in enumerate(l_form_section):
-        l_duty_section = sort_duty(set().union(*[set(dict_title_duty[title]) for title in l_title_section]))
+    for name, l_title in rules.sections:
+        l_question = rules.section_questions(l_title)
         l_section.append({
-            'name': str_section,
-            'duties': l_duty_section,
-            'ask_designation': any(title in l_title_ask_designation for title in l_title_section),
-            'ask_assign_twice': any(title in l_title_ask_assign_twice for title in l_title_section),
+            'name': name,
+            'duties': [duty for duty in rules.section_duties(l_title) if duty in set_held],
+            'questions': [{k: q[k] for k in ('key', 'label', 'yes', 'no')} for q in l_question],
+            # What a gas/Code.gs deployed before 'questions' goes by: the two it knew
+            **{'ask_' + key: any(q['key'] == key for q in l_question) for key in ('designation', 'assign_twice')},
         })
-        for title in l_title_section:
-            dict_section_title[title] = idx
+    dict_section_title = {title: idx for idx, (_, l_title) in enumerate(rules.sections) for title in l_title}
 
-    d_member_active = d_member.loc[d_member['active'] == True, :]
-    l_title_unmapped = sorted(set(
-        d_member_active.loc[~d_member_active['title_short'].isin(dict_section_title.keys()), 'title_short'].tolist()))
-    l_member, l_name_no_schedule = [], []
-    for _, row in d_member_active.iterrows():
+    l_member, l_title_unmapped, l_name_no_duty, l_name_no_schedule = [], set(), [], []
+    for _, row in active_members(d_member).iterrows():
         if row['title_short'] not in dict_section_title:
+            l_title_unmapped.add(row['title_short'])
+            continue
+        l_duty_member = [duty for duty in rules.member_duties(row) if duty in set_held]
+        if not l_duty_member:
+            l_name_no_duty.append(row['name_jpn_full'])
             continue
         id_member = norm_id_member(row['id_member'])
-        idx_section = dict_section_title[row['title_short']]
-        # ECT当番 is a matter of the person, not the title, so it can't be part of the section.
-        l_duty_member = sort_duty(l_section[idx_section]['duties'] + (['ect'] if row['ect_subleader'] == True else []))
         if dict_weekly is not None and id_member not in dict_weekly:
             l_name_no_schedule.append(row['name_jpn_full'])
         l_member.append({
             'id_member': id_member,
             'name': row['name_jpn_full'],
-            'section': idx_section,
+            'section': dict_section_title[row['title_short']],
             'duties': l_duty_member,
             # Starting answer: these date_duty keys 不可, every other one of the doctor's 可.
-            'unavailable': initial_unavailable((dict_weekly or {}).get(id_member, {}), l_day, l_duty_member),
+            'unavailable': initial_unavailable(rules, (dict_weekly or {}).get(id_member, {}), l_day, l_duty_member),
         })
 
     spec = {
         'version': VERSION_WEBFORM,
         'year': int(year_plan),
         'month': int(month_plan),
-        'title': f'{year_plan}年{month_plan}月 当直希望調査',
+        'survey_name': rules.general['survey_name'],
+        'title': '{}年{}月 {}'.format(year_plan, month_plan, rules.general['survey_name']),
         'deadline': str_deadline,
         'created_at': datetime.datetime.now().isoformat(timespec='seconds'),
-        'duty_labels': {duty: dict_jpn[duty] for duty in dict_jpn},
-        'duty_short': {duty: dict_short[duty] for duty in dict_jpn},
+        'duty_labels': dict(rules.label),
+        'duty_short': dict(rules.short),
         'days': l_day,
         'sections': l_section,
         'members': l_member,
     }
-    return spec, l_title_unmapped, l_name_no_schedule
+    return spec, sorted(l_title_unmapped), l_name_no_duty, l_name_no_schedule
 
 
 def read_webform_tokens(service_drive, id_config):
@@ -264,7 +267,7 @@ def update_webform_index(service_drive, id_config, spec):
     ym = f"{spec['year']}{spec['month']:02d}"
     # Re-running "Ask" for a month replaces its entry, which also reopens it if "Collect" closed it.
     if any(m['ym'] == ym and m.get('closed_at') for m in index.get('months', [])):
-        print('[NOTE] This month had been closed by "Collect" -- it is open for answers again.')
+        print('締め切っていた回答の受付を、再開しました。')
     l_month = [m for m in index.get('months', []) if m['ym'] != ym]
     l_month.append({'ym': ym, 'title': spec['title'], 'deadline': spec['deadline'],
                     'members': [m['id_member'] for m in spec['members']]})
@@ -285,7 +288,7 @@ def set_webform_closed(service_drive, id_config, year_plan, month_plan, closed):
     index = read_json(service_drive, id_config, FILENAME_INDEX, default=None) or {}
     entry = next((m for m in index.get('months', []) if m['ym'] == ym), None)
     if entry is None:
-        print('[WARNING] ' + ym + ' is not registered in ' + FILENAME_INDEX + ' -- re-run "Ask" to publish it.')
+        print('[注意] ' + FILENAME_INDEX + ' にこの月（' + ym + '）がありません。「調査」タブで公開し直してください。')
         return False
     if bool(entry.get('closed_at')) == closed:
         return False
@@ -297,20 +300,24 @@ def set_webform_closed(service_drive, id_config, year_plan, month_plan, closed):
     return True
 
 
-def publish_webform(services, dp, url_base, year_plan, month_plan, d_cal, d_cal_duty, d_member, str_deadline):
+def publish_webform(services, dp, rules, url_base, year_plan, month_plan, d_cal, d_cal_duty, d_member, str_deadline):
     """Write this month's webform.json, register the month (and any new doctor's token) in
     webform_index.json -- which also makes it the month open for answers -- and write
     webform_links.csv, an owner-side list of every doctor's URL (e.g. for re-sending one by
     hand). Returns (spec, d_link)."""
-    dict_weekly = read_weekly_schedule(services.sheets, services.drive, dp.id_config)
+    dict_weekly, l_missing = read_weekly_schedule(services.sheets, services.drive, dp.id_config, rules)
     if dict_weekly is None:
-        print(f'[WARNING] config/member has no "{WEEKLY_TAB}" tab -- every doctor starts with all slots 可.')
-    spec, l_title_unmapped, l_name_no_schedule = build_webform_spec(
-        year_plan, month_plan, d_cal, d_cal_duty, d_member, str_deadline, dict_weekly)
+        print('[注意] 名簿に週間スケジュール（{} タブ）がないため、全員、全枠「可」から始まります。'.format(WEEKLY_TAB))
+    if l_missing:
+        print('[注意] 週間スケジュールにない列（全員「可」として扱います）: ' + '、'.join(l_missing))
+    spec, l_title_unmapped, l_name_no_duty, l_name_no_schedule = build_webform_spec(
+        rules, year_plan, month_plan, d_cal, d_cal_duty, d_member, str_deadline, dict_weekly)
     if l_name_no_schedule:
-        print('[WARNING] No weekly-schedule row (starting with all slots 可):', ', '.join(l_name_no_schedule))
+        print('[注意] 週間スケジュール未登録（全枠「可」から始まります）: ' + '、'.join(l_name_no_schedule))
     if l_title_unmapped:
-        print('[WARNING] Active doctor(s) with a title_short not covered by l_form_section (left out of the survey):', l_title_unmapped)
+        print('[注意] 設定にない職名のため、調査の対象にしない先生がいます。職名: ' + '、'.join(l_title_unmapped))
+    if l_name_no_duty:
+        print('[注意] 担当できる枠がないため、調査の対象にしない先生: ' + '、'.join(l_name_no_duty))
     write_json(services.drive, dp.id_month, FILENAME_WEBFORM, spec)
     dict_token, n_new, ym_open = update_webform_index(services.drive, dp.id_config, spec)
 
@@ -318,53 +325,49 @@ def publish_webform(services, dp, url_base, year_plan, month_plan, d_cal, d_cal_
     d_link = pd.DataFrame([
         {'id_member': m['id_member'], 'name': m['name'], 'email': dict_email.get(m['id_member']),
          'url': member_url(url_base, dict_token[m['id_member']])}
-        for m in spec['members']])
+        for m in spec['members']], columns=['id_member', 'name', 'email', 'url'])
     for id_folder in dp.l_id_write:
         write_csv(services.drive, id_folder, 'webform_links.csv', d_link, index=False)
-    print(f'Published web-app survey for {len(spec["members"])} doctor(s); '
-          f'{n_new} new personal URL(s) issued, the rest unchanged from earlier months.')
-    if ym_open == f'{year_plan}{str(month_plan).zfill(2)}':
-        print('This month is now open for answers; earlier months are read-only.')
+    print('{} 名分の個人ページを公開しました（新しい URL {} 件、ほかは前の月までと同じ URL）。'.format(len(spec['members']), n_new))
+    if ym_open == f'{year_plan}{month_plan:02d}':
+        print('この月の回答の受付を始めました。前の月までのページは閲覧のみになります。')
     else:
-        print(f'[WARNING] A newer month ({ym_open}) is already published, so this month stays '
-              'read-only -- doctors can view it but not answer.')
+        print('[注意] これより後の月（{}年{}月）がすでに公開されているため、この月は閲覧のみで、回答できません。'.format(
+            int(ym_open[:4]), int(ym_open[4:])))
     return spec, d_link
 
 
-def draft_personal_emails(services, id_template, name_template, d_recipient, str_deadline):
+def draft_personal_emails(services, id_template, name_template, d_recipient, **dict_field):
     """Draft (never send) one email per row of d_recipient (columns name/email/url), each linking
     to that doctor's own (permanent) URL. The template (dutyshift/template/<name_template>.json) is the same
-    one the Google Form mode Bcc's to everyone; here it may additionally use {name}."""
+    one the Google Form mode Bcc's to everyone; here it may additionally use {name}. dict_field: what
+    else it may use (deadline, year, month)."""
     dict_email = load_email_template(services.drive, id_template, name_template)
     n_draft = 0
     for _, row in d_recipient.iterrows():
         email = row['email']
         if not (isinstance(email, str) and email.strip()):
-            print('[WARNING] No email on file for', row['name'], '-- no draft (URL is in webform_links.csv).')
+            print('[注意] メールアドレスがないため、下書きを作らなかった先生: {}（URL は webform_links.csv にあります）'.format(row['name']))
             continue
         str_button = str_email_button_html.format(url=row['url'], label=dict_email['button_label'])
-        str_body = dict_email['body'].format(button=str_button, deadline=str_deadline, name=row['name'])
+        str_body = dict_email['body'].format(button=str_button, name=row['name'], **dict_field)
         message = MIMEText(str_body, 'html')
         message['to'] = email.strip()
-        message['subject'] = dict_email['subject'].format(deadline=str_deadline, name=row['name'])
+        message['subject'] = dict_email['subject'].format(name=row['name'], **dict_field)
         str_raw = base64.urlsafe_b64encode(message.as_bytes()).decode()
         services.gmail.users().drafts().create(userId='me', body={'message': {'raw': str_raw}}).execute()
         n_draft += 1
-    print('Drafted', n_draft, 'personal email(s) (not sent).')
+    print('各先生あてのメールの下書きを {} 通作成しました（未送信）。'.format(n_draft))
 
 
-def _bool_or_nan(value):
-    return value if isinstance(value, bool) else np.nan
-
-
-def read_webform_responses(service_drive, id_month, d_cal_duty, d_member):
+def read_webform_responses(service_drive, id_month, d_cal_duty, d_member, rules):
     """Every doctor's latest web-app submission, shaped like script/collect.py's Google Form
-    parse: (d_head, d_availability), row-aligned. d_head has name_jpn_full/timestamp/designation/
-    assign_twice/request; d_availability has one 0/1/2 (NaN: not asked) column per date_duty in
-    d_cal_duty's order. The web app stores each doctor's final per-date answers (weekly schedule
-    already applied as the starting values), so no schedule logic is needed here."""
+    parse: (d_head, d_availability), row-aligned. d_head has name_jpn_full, timestamp, request and
+    one True/False/NaN column per question of the rules; d_availability has one 0/1/2 (NaN: not
+    asked) column per date_duty in d_cal_duty's order. The web app stores each doctor's final
+    per-date answers (weekly schedule already applied as the starting values), so no schedule
+    logic is needed here."""
     l_date_duty = [str(date) + '_' + duty for date, duty in zip(d_cal_duty['date'], d_cal_duty['duty'])]
-    l_col_head = ['name_jpn_full', 'timestamp', 'designation', 'assign_twice', 'request']
 
     result = check_gdrive_folder(service_drive, id_month, NAME_RESPONSE_FOLDER)
     l_file = list_folder_files(service_drive, result['id_folder_child']) if result['exist'] else []
@@ -377,20 +380,21 @@ def read_webform_responses(service_drive, id_month, d_cal_duty, d_member):
         resp = read_json_by_id(service_drive, file['id'])
         id_member = norm_id_member(resp.get('id_member'))
         if id_member not in dict_name:
-            print('[WARNING] Response from an id_member not in this month\'s roster, ignored:', file['name'])
+            print('[注意] この月の名簿にいない id_member の回答を無視しました: ' + file['name'])
             continue
+        # A gas/Code.gs deployed before 'answers' wrote the two questions it knew at the top level
+        dict_answer = {**resp, **(resp.get('answers') or {})}
         request = (resp.get('request') or '').strip()
         l_head.append({
             'name_jpn_full': dict_name[id_member],
             'timestamp': resp['submitted_at'],
-            'designation': _bool_or_nan(resp.get('designation')),
-            'assign_twice': _bool_or_nan(resp.get('assign_twice')),
+            **{key: dict_answer[key] if isinstance(dict_answer.get(key), bool) else np.nan for key in rules.questions},
             'request': request if request else np.nan,
         })
         dict_availability = resp.get('availability', {})
         l_availability.append([float(dict_availability[dd]) if dict_availability.get(dd) in (0, 1, 2) else np.nan
                                for dd in l_date_duty])
 
-    d_head = pd.DataFrame(l_head, columns=l_col_head)
+    d_head = pd.DataFrame(l_head, columns=['name_jpn_full', 'timestamp'] + list(rules.questions) + ['request'])
     d_availability = pd.DataFrame(l_availability, columns=l_date_duty, dtype=float)
     return d_head, d_availability

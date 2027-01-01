@@ -1,18 +1,21 @@
 """Render the web app's page locally, with sample data and no Google account involved -- for
-working on its design without redeploying. Writes gas/preview.html (gitignored); open it in a
-browser. The page shows two months: --ym (open for answers) and the month before it (closed,
-with a sample answer, and with swap requests open: a made-up roster in which the sample doctor
-holds a few slots). The sample doctor's registered weekly schedule rules out 火AM, 木PM on
-odd weeks, and 金当直, so those cells start at ×. Server calls are stubbed: "提出する" just logs the answer to the browser
-console, and the month switcher swaps between the two sample months.
+working on its design without redeploying, or seeing what a department's rules make of it. Writes
+gas/preview.html (gitignored); open it in a browser. The page shows two months: --ym (open for
+answers) and the month before it (closed, with a sample answer, and with swap requests open: a
+made-up roster in which the sample doctor holds a few slots). The sample doctor's registered
+weekly schedule rules out Tuesday's first column, Thursday's second (in odd weeks) and Friday's
+last, so those cells start at ×. Server calls are stubbed: "提出する" just logs the answer to the
+browser console, and the month switcher swaps between the two sample months.
 
-    python gas/preview.py                     # next month, 助教（指導医）'s section
+    python gas/preview.py                     # next month, the third section: 助教（指導医）
     python gas/preview.py --ym 202701 --section 5 --previous
+    python gas/preview.py --rules two_doctors --section 0       # a template of script/rules_template/
+    python gas/preview.py --rules ~/dutyshift_rules.json        # the 設定 tab's ファイルに書き出す
 
 The page data is built by the same code "Ask" uses (script/webform.py::build_webform_spec);
 the one-doctor slice mirrors gas/Code.gs::buildPayload_.
 """
-import argparse, datetime, json, os, sys, types
+import argparse, datetime, json, os, sys
 
 DIR_GAS = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(DIR_GAS))
@@ -20,17 +23,11 @@ sys.path.insert(0, os.path.dirname(DIR_GAS))
 import jpholiday
 import pandas as pd
 
-from script.helper import prep_calendar
-from script.parameter import (
-    dict_score_duty, dict_class_duty, l_day_ect, day_em, l_week_em, l_form_section,
-)
-from script.webform import build_webform_spec, norm_id_member
+from script.form import duty_table
+from script.rules import TEMPLATE_DEFAULT, Rules, list_templates, split_date_duty, template
 from script.swap import build_swap_spec
+from script.webform import build_webform_spec, norm_id_member
 from build_page import assemble  # gas/ is on sys.path: this file's own folder
-
-# A made-up registered weekly schedule, in read_weekly_schedule's shape: (wday, slot) -> 'all' or
-# the weeks of the month (1-5) it applies to.
-SAMPLE_WEEKLY = {(1, 'AM'): 'all', (3, 'PM'): frozenset({1, 3, 5}), (4, '当直'): 'all'}
 
 MOCK_RUN = """<script>
 window.google = { script: { run: (function () {
@@ -82,46 +79,57 @@ def build_payload(spec, idx_section, previous, editable, months):
         'editable': editable,
         'months': months,
         'year': spec['year'], 'month': spec['month'],
-        'title': spec['title'], 'deadline': spec['deadline'],
+        'title': spec['title'], 'survey_name': spec['survey_name'], 'deadline': spec['deadline'],
         'name': member['name'],
         'duties': member['duties'],
         'duty_labels': {d: spec['duty_labels'][d] for d in member['duties']},
         'duty_short': {d: spec['duty_short'][d] for d in member['duties']},
         'initial_unavailable': member['unavailable'],
-        'ask_designation': section['ask_designation'],
-        'ask_assign_twice': section['ask_assign_twice'],
+        'questions': section['questions'],
         'days': [dict(day, duties=[d for d in day['duties'] if d in member['duties']]) for day in spec['days']],
         'previous': previous,
         'swap': None,
     }
 
 
-def sample_swap(spec, id_member):
-    """The 変更申請 section for a made-up roster: eight doctors taking turns, on-call where the
-    day/night doctor isn't designated. Mirrors gas/Code.gs::buildSwap_."""
+def sample_swap(rules, d_cal, id_member, year, month):
+    """The 変更申請 section for a made-up roster: eight doctors taking turns, every other one with all
+    qualifications, a back-up duty where the day's doctors lack its one. Mirrors
+    gas/Code.gs::buildSwap_."""
     l_id = list(range(id_member, id_member + 8))
-    d_member = pd.DataFrame({'id_member': l_id, 'active': True, 'designation': [i % 2 == 0 for i in range(8)],
-                             'name_jpn_full': ['見本 ' + c for c in '太郎 花子 一郎 二郎 三郎 四郎 五郎 六郎'.split()]})
-    designation = dict(zip(l_id, d_member['designation']))
-    l_date_duty = [(day['date'], duty) for day in spec['days'] for duty in day['duties']]
-    main = {dd: l_id[n % 8] for n, dd in enumerate(dd for dd in l_date_duty if not dd[1].startswith('oc'))}
-    rows = [{'date_duty': f'{date}_{duty}',
-             'id_member': main.get((date, duty)) or (None if designation[main[(date, duty[2:])]] else l_id[date % 4 * 2])}
-            for date, duty in l_date_duty]
-    d_availability = pd.DataFrame([[(i + date) % 3 for i in l_id] for date, _ in l_date_duty],
-                                  index=[r['date_duty'] for r in rows], columns=l_id)
-    d_cal = pd.DataFrame({'date': [d['date'] for d in spec['days']], 'title_date': [d['label'] for d in spec['days']]})
-    swap = build_swap_spec(spec['year'], spec['month'], pd.DataFrame(rows), d_member, d_availability, d_cal)
+    d_member = pd.DataFrame({'id_member': l_id, 'active': True, 'title_short': list(rules.title)[0],
+                             'name_jpn_full': ['見本 ' + c for c in '太郎 花子 一郎 二郎 三郎 四郎 五郎 六郎'.split()],
+                             **{q: [i % 2 == 0 for i in range(8)] for q in rules.qualification}})
+    dict_seat, turn = {}, 0
+    d_slot = rules.slot_table(d_cal)
+    for date_duty, n in zip(d_slot['date_duty'], d_slot['cnt_max']):
+        if split_date_duty(date_duty)[1] in rules.backups:
+            continue
+        for i in range(n):
+            dict_seat[date_duty + (f'_{i + 1}' if i else '')] = l_id[turn % 8]
+            turn += 1
+    for date_duty in d_slot['date_duty']:
+        date, duty = split_date_duty(date_duty)
+        if duty in rules.backups:
+            l_main = [i for seat, i in dict_seat.items() if split_date_duty(seat)[0] == date and split_date_duty(seat)[1] in rules.duty[duty]['backup_for']]
+            dict_seat[date_duty] = None if any((i - id_member) % 2 == 0 for i in l_main) else l_id[date % 4 * 2]
+    d_availability = pd.DataFrame([[(i + split_date_duty(dd)[0]) % 3 for i in l_id] for dd in d_slot['date_duty']],
+                                  index=d_slot['date_duty'], columns=l_id)
+    swap = build_swap_spec(rules, year, month, pd.DataFrame(list(dict_seat.items()), columns=['date_duty', 'id_member']),
+                           d_member, d_availability, d_cal)
     names = {m['id_member']: m['name'] for m in swap['members']}
     slots = []
     for key, slot in swap['slots'].items():
         if slot['id_member'] != id_member:
             continue
+
+        def text(i):
+            return None if i is None else slot['warn_text'][i]
         named = lambda l_option: None if l_option is None else [
-            {'warn': None, **o, 'name': names[o['id']]} for o in l_option]
-        slots.append({'slot': key, 'label': slot['label'], 'main_label': slot.get('main_label'),
-                      'oc_label': slot.get('oc_label'), 'options': named(slot['options']),
-                      'can_clear': slot.get('can_clear', False), 'warn_clear': slot.get('warn_clear'),
+            {**o, 'name': names[o['id']], 'warn': o.get('warn'), 'text': text(o.get('text'))} for o in l_option]
+        slots.append({'slot': key, 'label': slot['label'], **{k: slot.get(k) for k in ('main_label', 'oc_label', 'qual_label', 'sub_label')},
+                      'options': named(slot['options']),
+                      'can_clear': slot.get('can_clear', False), 'warn_clear': slot.get('warn_clear'), 'text_clear': text(slot.get('text_clear')),
                       'oc_options': named(slot.get('oc_options')), 'request': None})
     return {'slots': slots, 'applied': []}
 
@@ -140,34 +148,32 @@ def sample_previous(payload):
             availability[key] = v
     return {'submitted_at': datetime.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%S.000Z'),
             'availability': availability, 'overridden': overridden,
-            'designation': True if payload['ask_designation'] else None,
-            'assign_twice': False if payload['ask_assign_twice'] else None,
+            'answers': {q['key']: i % 2 == 0 for i, q in enumerate(payload['questions'])},
             'request': '第2週は学会のため不在です。'}
 
 
-def sample_spec(year, month, today):
-    l_holiday = [d.day for d, _ in jpholiday.month_holidays(year, month)]
-    dp = types.SimpleNamespace(l_id_write=[], service_drive=None)  # prep_calendar writes nowhere
-    d_cal, _, _, _ = prep_calendar(dp, l_holiday, l_day_ect, [], day_em, l_week_em,
-                                   year, month, dict_score_duty, dict_class_duty)
-    d_cal_duty = pd.concat([
-        pd.DataFrame({'date': d_cal.loc[d_cal[duty] == True, 'date'], 'duty': duty})
-        for duty in ['ect', 'am', 'pm', 'day', 'ocday', 'night', 'emnight', 'ocnight']])
-
-    titles = [titles[0] for _, titles in l_form_section]
+def sample_spec(rules, year, month, today):
+    """(webform.json for one doctor per section, all of them with every qualification but those of
+    whole sections; calendar)"""
+    d_cal = rules.calendar_table(year, month, [d.day for d, _ in jpholiday.month_holidays(year, month)])
+    d_cal_duty = duty_table(rules, d_cal, rules.slot_table(d_cal), 'webapp')
+    titles = [l_title[0] for _, l_title in rules.sections]
     d_member = pd.DataFrame({
         'id_member': range(1, len(titles) + 1),
         'name_jpn_full': ['見本 太郎'] * len(titles),
         'title_short': titles,
         'active': True,
-        'ect_subleader': [title in ('assist_leader', 'assist_subleader', 'limtermclin') for title in titles],
-        'email': None,
+        **{q: True for q in rules.qualification},
     })
     deadline = today + datetime.timedelta(days=7)
     str_deadline = f"{deadline.month}/{deadline.day}({'月火水木金土日'[deadline.weekday()]})"
-    dict_weekly = {norm_id_member(i): SAMPLE_WEEKLY for i in d_member['id_member']}
-    spec, _, _ = build_webform_spec(year, month, d_cal, d_cal_duty, d_member, str_deadline, dict_weekly)
-    return spec
+    # A made-up registered weekly schedule, in read_weekly_schedule's shape: (wday, slot) -> 'all' or
+    # the weeks of the month (1-5) it applies to
+    l_slot = rules.weekly_slots
+    weekly = {(1, l_slot[0]): 'all', (3, l_slot[min(1, len(l_slot) - 1)]): frozenset({1, 3, 5}), (4, l_slot[-1]): 'all'}
+    dict_weekly = {norm_id_member(i): weekly for i in d_member['id_member']}
+    spec, _, _, _ = build_webform_spec(rules, year, month, d_cal, d_cal_duty, d_member, str_deadline, dict_weekly)
+    return spec, d_cal
 
 
 def main():
@@ -175,25 +181,34 @@ def main():
     next_month = (today.replace(day=1) + datetime.timedelta(days=32)).replace(day=1)
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     parser.add_argument('--ym', default=next_month.strftime('%Y%m'), help='yyyymm (default: next month)')
-    parser.add_argument('--section', type=int, default=2,
-                        help='index into l_form_section: ' + ', '.join(f'{i}={s}' for i, (s, _) in enumerate(l_form_section)))
+    parser.add_argument('--rules', default=TEMPLATE_DEFAULT, help='a JSON file of rules, or one of the templates: '
+                        + ', '.join(name for name, _, _ in list_templates()))
+    parser.add_argument('--section', type=int, help="which of the survey's sections, counted from 0")
     parser.add_argument('--previous', action='store_true', help='show as if already submitted once')
     parser.add_argument('--out', default=os.path.join(DIR_GAS, 'preview.html'))
     args = parser.parse_args()
 
+    if args.rules.endswith('.json'):
+        with open(os.path.expanduser(args.rules), encoding='utf-8') as f:
+            rules = Rules(json.load(f))
+    else:
+        rules = Rules(template(args.rules))
     year, month = int(args.ym[:4]), int(args.ym[4:])
     year_prev, month_prev = (year, month - 1) if month > 1 else (year - 1, 12)
     ym, ym_prev = f'{year}{month:02d}', f'{year_prev}{month_prev:02d}'
     months = [{'ym': ym, 'editable': True}, {'ym': ym_prev, 'editable': False, 'swap': True}]
 
-    spec = sample_spec(year, month, today)
-    payload = build_payload(spec, args.section, None, True, months)
+    spec, _ = sample_spec(rules, year, month, today)
+    l_section = [m['section'] for m in spec['members']]   # sections nobody is asked anything in have no page
+    section = args.section if args.section is not None else l_section[min(2, len(l_section) - 1)]
+    print('Sections: ' + ', '.join('{}={}'.format(i, spec['sections'][i]['name']) + (' *' if i == section else '') for i in l_section))
+    payload = build_payload(spec, section, None, True, months)
     if args.previous:
         payload['previous'] = sample_previous(payload)
-    spec_prev = sample_spec(year_prev, month_prev, today)
-    payload_prev = build_payload(spec_prev, args.section, None, False, months)
+    spec_prev, d_cal_prev = sample_spec(rules, year_prev, month_prev, today)
+    payload_prev = build_payload(spec_prev, section, None, False, months)
     payload_prev['previous'] = sample_previous(payload_prev)
-    payload_prev['swap'] = sample_swap(spec_prev, id_member=1)
+    payload_prev['swap'] = sample_swap(rules, d_cal_prev, 1, year_prev, month_prev)
     payloads = {ym: payload, ym_prev: payload_prev}
 
     html = assemble(

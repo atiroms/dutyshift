@@ -39,7 +39,10 @@ def _parse_iso(value):
 def format_local(value):
     """'2026-12-20T03:04:05.000Z' -> '12/20 12:04' (local time)."""
     dt = _parse_iso(value)
-    return dt.astimezone().strftime('%-m/%-d %H:%M') if dt else ''
+    if dt is None:
+        return ''
+    dt = dt.astimezone()
+    return '{}/{} {:%H:%M}'.format(dt.month, dt.day, dt)
 
 
 def read_progress(service_drive, id_month):
@@ -54,7 +57,7 @@ def mark_progress(service_drive, id_month, event):
         record.setdefault('events', {})[event] = now_iso()
         write_json(service_drive, id_month, FILENAME_PROGRESS, record)
     except Exception:
-        print('[WARNING] Could not record progress (' + event + '):')
+        print('[注意] 進み具合を記録できませんでした（' + event + '）:')
         print(traceback.format_exc())
 
 
@@ -79,7 +82,7 @@ def month_status(config, year_plan, month_plan):
 
     services = get_services(config, SCOPE_ALL)
     ym = '{:04d}{:02d}'.format(year_plan, month_plan)
-    result_config = check_gdrive_path(services.drive, 'dutyshift/config', quiet=True)
+    result_config = check_gdrive_path(services.drive, 'config', quiet=True)
     id_config = result_config['l_id_folder'][-1] if result_config['exist'] else None
     result_month = check_gdrive_path(services.drive, month_folder_path(year_plan, month_plan), quiet=True)
     id_month = result_month['l_id_folder'][-1] if result_month['exist'] else None
@@ -94,12 +97,14 @@ def month_status(config, year_plan, month_plan):
     done, detail, flags, warnings = {}, {}, {}, []
 
     # Roster
-    l_tab = []
+    l_tab = None
     if id_config:
         try:
             l_tab = list_gsheet_tabs(services.sheets, services.drive, id_config, 'member')
         except FileNotFoundError:
             pass
+    flags['setup'] = l_tab is not None   # there is a roster sheet at all
+    l_tab = l_tab or []
     done['roster'] = member_sheet_name(year_plan, month_plan) in l_tab
     detail['roster'] = member_sheet_name(year_plan, month_plan) if done['roster'] else '未作成'
 
@@ -167,6 +172,9 @@ def month_status(config, year_plan, month_plan):
     for key in ('dropin', 'calendar', 'fixed'):
         done[key] = events.get(key) is not None or legacy
         detail[key] = '記録なし' if legacy else format_local(events.get(key))
+    flags['use_calendar'] = bool(id_config and (read_json(services.drive, id_config, 'config.json', default=None) or {}).get('id_calendar'))
+    if not done['calendar'] and not flags['use_calendar']:
+        done['calendar'], detail['calendar'] = True, '使いません'
     if legacy:
         flags['calendar_published'] = None
         flags['dropin_sent'] = True   # unknown: assume it went out, so re-optimizing asks first
@@ -180,6 +188,8 @@ def month_status(config, year_plan, month_plan):
         else:
             state = 'todo'
         l_stage.append({'key': key, 'label': label, 'tab': tab, 'state': state, 'detail': detail.get(key, '')})
+    if not flags['setup']:
+        next_action = '名簿がまだありません。「設定」タブの「準備・接続先」で、最初の準備をしてください。'
     if next_action is None:
         next_action = 'この月の作業はすべて済んでいます。交代申請は「交代」タブで処理します。'
     return {'ym': ym, 'year': year_plan, 'month': month_plan, 'stages': l_stage, 'next': next_action,

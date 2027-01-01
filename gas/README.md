@@ -9,6 +9,12 @@ mark the days they'd like as 希望 (◎), and submit. Only the newest published
 and only until the 回答状況 tab closes it. Earlier months stay viewable, read-only.
 Once a month's roster is out, the same page also takes swap requests (変更申請) for it.
 
+Which duties the page asks about, its yes/no questions, its name and its wording for
+qualifications all come from the department's rules (`script/rules.py`, the GUI's 設定 tab) by way of
+`webform.json` and `swap.json`, so nothing here has to be edited for another department. Each
+department deploys a script of its own; the same steps in Japanese, for somebody setting one up, are
+in [docs/SETUP_GUIDE_JA.md](../docs/SETUP_GUIDE_JA.md).
+
 No server: Google hosts the script, and it talks to the Python side only through Drive files
 (see the header of `Code.gs`, `script/webform.py` and `script/swap.py`). Doctors open a static copy of the page
 hosted on GitHub Pages (`web/index.html`, built by `build_page.py`). It fetches its data from
@@ -23,8 +29,8 @@ that: Google rewrites the address to `.../macros/u/1/s/...` and shows "現在、
 | `index.html` / `style.html` / `app.html` | The page: markup, CSS, and client JS. |
 | `art.html` | The header's twelve monthly pictures (inline SVG, one `<symbol>` per month). |
 | `appsscript.json` | Manifest: runs as the deploying user, accessible to anyone with the link. |
-| `build_page.py` | Builds the static page, `web/index.html`, pointed at `url_webapp` (`python gas/build_page.py`). |
-| `preview.py` | Renders the page locally with sample data, for design work (`python gas/preview.py`). |
+| `build_page.py` | Builds the static page, `web/index.html`, pointed at `url_webapp` and named after the rules' 調査の名前 (`python gas/build_page.py`; `--api`/`--name` give both by hand, without reading Drive). |
+| `preview.py` | Renders the page locally with sample data, for design work: `python gas/preview.py`, or for other rules `--rules simple` (a template's name, or a JSON file exported from the 設定 tab). |
 
 ## One-time setup
 
@@ -41,23 +47,25 @@ Do this with the same Google account that owns the `dutyshift` Drive folder.
 
    Then approve the Drive permission prompt. If you see "Google hasn't verified this app",
    click **Advanced** → **Go to ... (unsafe)**. This is your own script.
-5. Copy the deployment's **Web app URL** (ends in `/exec`) into `dutyshift/config/config.json`
-   on Drive as `"url_webapp"`. Use the address exactly as the deployment dialog shows it, with
-   no `/u/<n>/` in it.
-6. Build the static page with `python gas/build_page.py`. It reads `url_webapp` from Drive and
-   writes `web/index.html`.
+5. Copy the deployment's **Web app URL** (ends in `/exec`) into the GUI's 設定 tab → 準備・接続先 →
+   調査ページの Web アプリ (`"url_webapp"` in `dutyshift/config/config.json` on Drive). Use the address
+   exactly as the deployment dialog shows it, with no `/u/<n>/` in it.
+6. Build the static page with `python gas/build_page.py`. It reads `url_webapp` and the survey's name
+   from Drive and writes `web/index.html`. Don't publish the copy that comes with the repository: it
+   calls the script of the department it was built for.
 7. Publish it on GitHub Pages: in the repository's **Settings** → **Pages**, set *Source* to
    **GitHub Actions**. Then merge `web/index.html` into `main`, and the workflow
    `.github/workflows/pages.yml` deploys it. It also runs from the Actions tab
    (*Publish survey page* → *Run workflow*). The page is at `https://<user>.github.io/<repo>/`.
    It holds no data and no token, only the `/exec` URL it calls.
-8. Put that page address into `config.json` as `"url_page"` (e.g.
-   `"https://atiroms.github.io/dutyshift/"`). From then on, every link Ask and the reminder put
+8. Put that page's address into 設定 → 準備・接続先 → 調査ページの公開先 (`"url_page"` in `config.json`,
+   e.g. `"https://atiroms.github.io/dutyshift/"`). From then on, every link Ask and the reminder put
    in an email is `<url_page>?t=<token>`. Without `url_page`, links fall back to
    `<url_webapp>?t=<token>`. A token works with either address, so links already sent keep working.
 
-If `dutyshift` is not a top-level folder in My Drive, set the Script Property
-`DUTYSHIFT_FOLDER_ID` (Project Settings → Script Properties) to its folder id.
+If the app's folder is not a top-level one in My Drive called `dutyshift` (somebody making the
+rosters of several departments gives each its own `root_folder` in `config.local.json`), set the
+Script Property `DUTYSHIFT_FOLDER_ID` (Project Settings → Script Properties) to its folder id.
 
 ## Updating the code
 
@@ -65,9 +73,15 @@ After changing the HTML files, re-run `python gas/build_page.py` and publish `we
 above). After changing any file, paste it into the editor again, then go to **Deploy** →
 **Manage deployments** → ✏️ → Version: **New version** → **Deploy**. Editing the existing
 deployment keeps the same `/exec` URL. Deploy before publishing the next month with Ask: an older
-`Code.gs` ignores what it doesn't know in `webform.json` (e.g. each doctor's `duties`, which carry
-the ECT slots), without any error. A **New deployment** would create a different URL, and
-every link already mailed out would break.
+`Code.gs` ignores what it doesn't know in `webform.json`, without any error. A **New deployment**
+would create a different URL, and every link already mailed out would break.
+
+The page and the script work in any combination of old and new, so they needn't be updated at the
+same moment. What an old `Code.gs` (up to 2026) lacks: it only knows the two questions 指定医 and
+月2回 (any other is neither shown nor saved), and the swap warnings are always worded for 指定医. It
+also goes on using a month's old folder for up to 6 hours after that was deleted and made anew.
+`webform.json` and the saved answers keep the old fields (`ask_designation`, `designation`, …) next to
+the new ones (`questions`, `answers`) for that reason.
 
 To check that the deployed `Code.gs` knows an action, POST it with a made-up token: a known action
 answers "URL が正しくないか、…", an unknown one "不正なリクエストです。". Nothing is written.
@@ -85,17 +99,18 @@ from the editor as above.
    `webform_links.csv` (every doctor's URL, for re-sending by hand). It also registers the
    month in `dutyshift/config/webform_index.json`, which makes it the month open for answers
    and closes the earlier ones. Finally it drafts one email per doctor. The `announce` template
-   may use `{name}` in addition to `{button}`/`{deadline}`. A doctor's URL (`<url_page>?t=<token>`)
+   may use `{name}` in addition to `{button}`/`{deadline}`/`{year}`/`{month}`. A doctor's URL (`<url_page>?t=<token>`)
    is issued the first time they appear and never changes after that.
    Before running it, update the `weekly` tab if anyone's regular schedule changed. One row per
-   doctor: `id_member`, `氏名`, `職名`, then `月AM`, `月PM`, `月当直`, …, `日当直`. A cell is blank
+   doctor: `id_member`, `氏名`, `職名`, then one column per weekday and slot of the day, as the rules
+   have them (by default `月AM`, `月PM`, `月当直`, …, `日当直`). A cell is blank
    (available), `×` (unavailable every week), or `×第1,3` (only the 1st and 3rd such weekday of
    the month). Weekday holidays ignore it. Ask warns about doctors with no row (they start
    all-可) and stops on a cell it can't read. A doctor's starting values are fixed when Ask
    runs, so a change made afterwards needs Ask re-run.
-   Doctors whose roster row has `ect_subleader` also get ECT slots; the `月AM`, `水AM`, `木AM` cells
-   set their starting values, as for 午前日直. Someone made a candidate after Ask has no ECT slots
-   until Ask is re-run, and Collect counts them as 不可 for ECT.
+   A duty that takes a qualification (by default ECT当番, for the doctors marked `ect_subleader` in the
+   roster) is only asked of doctors who have it. Someone given the qualification after Ask has no
+   such slots until Ask is re-run, and Collect counts them as 不可 for that duty.
 2. Doctors answer. Each submission overwrites `webform_response/<id_member>.json`. Every
    version is also kept in `webform_response/history/`. Doctors can reopen their link to
    check or change their answer.
@@ -108,11 +123,12 @@ from the editor as above.
    it. The Google Form mode works the same way (the form stops or resumes accepting responses).
 
 4. Once the provisional roster goes out (通知・公開 tab), the month's page also shows **変更申請**: the
-   doctor's own slots, each with a choice of who takes over and an on-call warning when 指定医 status
-   changes. Requests land in `swap_request/<id_member>.json`; the 交代 tab lists them and applies the
-   ones you tick. The old swap Google Form is still read for as long as `config.json` has
-   `url_replace_form`. Nothing links to the form any more except calendar events up to
-   January 2027; remove that key once those are over.
+   doctor's own slots, each with a choice of who takes over and a warning when a qualification the
+   slot needs would be missing, or an on-call doctor becomes necessary or unnecessary. Requests
+   land in `swap_request/<id_member>.json`; the 交代 tab lists them and applies the ones you tick.
+   The old swap Google Form is still read for as long as `config.json` has `url_replace_form`.
+   Nothing links to the form any more except calendar events up to January 2027; remove that key
+   once those are over.
 
 To revoke a URL (e.g. a link was forwarded by mistake), delete that doctor's entry from
 `members` in `webform_index.json`, then re-run Ask. They get a new token, and so a new URL.
