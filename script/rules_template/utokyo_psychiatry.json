@@ -1,0 +1,99 @@
+{
+  "version": 1,
+  "template": {
+    "label": "東大病院 精神神経科",
+    "note": "午前・午後日直、日直、当直、オンコール（指定医が不在のときだけ）、ECT当番。"
+  },
+  "general": {
+    "title": "精神神経科　日当直",
+    "location": "東大病院",
+    "survey_name": "当直希望調査",
+    "contact": "当直係",
+    "wday_holiday": ["土", "日"],
+    "date_holiday": [],
+    "score_start": {"month": 4},
+    "avoid_time_overlap": true,
+    "weight_wish": 0
+  },
+  "duties": [
+    {"key": "ect", "name": "ECT当番", "short": "ECT", "start": "07:30", "end": "11:00",
+     "staff": {"月": "1", "水": "1", "木": "1", "指定日": "1"},
+     "require": ["ect_subleader"], "weekly": ["AM"], "form_same_as": "am"},
+    {"key": "am", "name": "午前日直", "short": "午前", "start": "08:30", "end": "12:30",
+     "staff": {"月": "1", "火": "1", "水": "1", "木": "1", "金": "1"}, "weekly": ["AM"]},
+    {"key": "pm", "name": "午後日直", "short": "午後", "start": "12:30", "end": "17:15",
+     "staff": {"月": "1", "火": "1", "水": "1", "木": "1", "金": "1"}, "weekly": ["PM"]},
+    {"key": "day", "name": "日直", "short": "日直", "start": "08:30", "end": "17:15",
+     "staff": {"土": "1", "日": "1", "祝": "1"}, "weekly": ["AM", "PM"]},
+    {"key": "ocday", "name": "日直OC", "short": "日OC", "start": "08:30", "end": "17:15",
+     "staff": {"土": "1", "日": "1", "祝": "1"},
+     "backup_for": ["day"], "backup_without": "designation", "weekly": ["AM", "PM"]},
+    {"key": "night", "name": "当直", "short": "当直", "start": "17:15", "end": "32:30",
+     "staff": {"月": "1", "火": "1", "水": "1", "木": "1", "金": "1", "土": "1", "日": "1", "祝": "1"}, "weekly": ["当直"]},
+    {"key": "emnight", "name": "救急当直", "short": "救急", "start": "17:15", "end": "32:30",
+     "staff": {}, "replaces": ["night", "ocnight"], "weekly": ["当直"], "mark": "(救急)"},
+    {"key": "ocnight", "name": "当直OC", "short": "当OC", "start": "17:15", "end": "32:30",
+     "staff": {"月": "1", "火": "1", "水": "1", "木": "1", "金": "1", "土": "1", "日": "1", "祝": "1"},
+     "backup_for": ["night"], "backup_without": "designation", "weekly": ["当直"]}
+  ],
+  "qualifications": [
+    {"key": "designation", "name": "指定医", "name_not": "非指定医"},
+    {"key": "ect_subleader", "name": "ECT当番の対象", "name_not": "対象外"}
+  ],
+  "questions": [
+    {"key": "designation", "label": "指定医の有無", "yes": "指定医", "no": "非指定医"},
+    {"key": "assign_twice", "label": "月2回ご担当の可否", "yes": "可", "no": "不可", "max_yes": 2, "max_no": 1}
+  ],
+  "titles": [
+    {"key": "assoc", "section": "准教授", "duties": ["ect", "ocday", "ocnight"]},
+    {"key": "instr", "section": "講師", "duties": ["ect", "am", "pm", "ocday", "ocnight"]},
+    {"key": "assist_leader", "section": "助教（指導医）", "duties": ["ect", "am", "pm", "day", "ocday", "night", "emnight", "ocnight"]},
+    {"key": "assist_subleader", "section": "助教（副指導医、こころの発達診療部）", "duties": ["ect", "am", "pm", "day", "night", "emnight"]},
+    {"key": "assist_kokoro", "section": "助教（副指導医、こころの発達診療部）", "duties": ["ect", "am", "pm", "day", "night", "emnight"]},
+    {"key": "limtermclin", "section": "特任臨床医", "duties": ["ect", "am", "pm", "day", "night", "emnight"], "fulltime": true,
+     "questions": ["designation"]},
+    {"key": "stud", "section": "大学院生", "duties": ["ect", "day", "night", "emnight"], "questions": ["designation", "assign_twice"]}
+  ],
+  "classes": [
+    {"key": "ampm", "name": "平日日直", "duties": ["am", "pm"], "target": "even"},
+    {"key": "daynight_tot", "name": "日当直計", "duties": ["day", "night", "emnight"], "target": "even"},
+    {"key": "night_em", "name": "救急当直", "duties": ["emnight"], "target": "even"},
+    {"key": "night_wd", "name": "平日当直", "duties": ["night:wd", "emnight"], "target": "low"},
+    {"key": "daynight_hd", "name": "休日日当直", "duties": ["day", "night:hd"], "target": "low"},
+    {"key": "oc_tot", "name": "オンコール計", "duties": ["ocday", "ocnight"], "target": "even"},
+    {"key": "oc_day", "name": "日直OC", "duties": ["ocday"], "target": "low"},
+    {"key": "oc_night", "name": "当直OC", "duties": ["ocnight"], "target": "low"},
+    {"key": "ect", "name": "ECT", "duties": ["ect"], "target": "even"}
+  ],
+  "axes": [
+    {"key": "ampm", "name": "平日日直", "weights": {"am": 0.5, "pm": 0.5}, "weight_month": 0.001, "weight_total": 0.01},
+    {"key": "daynight", "name": "当直・休日日直", "weights": {"day": 1, "night": 1, "emnight": 1.5},
+     "weight_month": 0.001, "weight_total": 0.01},
+    {"key": "ampmdaynight", "name": "日当直計", "weights": {"am": 0.5, "pm": 0.5, "day": 1, "night": 1, "emnight": 1.5},
+     "weight_month": 0.001, "weight_total": 0.01},
+    {"key": "oc", "name": "オンコール", "weights": {"ocday": 1, "ocnight": 1}, "weight_month": 0.001, "weight_total": 0.01},
+    {"key": "ect", "name": "ECT当番", "weights": {"ect": 1}, "weight_month": 0.01, "weight_total": 0.1}
+  ],
+  "overlap": [
+    {"name": "午後日直と、その日の当直", "same_day": ["pm", "night", "emnight", "ocnight"], "mode": "forbid"},
+    {"name": "当直と、翌日の午前日直・ECT当番", "same_day": ["night", "emnight", "ocnight"], "next_day": ["ect", "am"], "mode": "forbid"}
+  ],
+  "close": [
+    {"key": "daynight", "name": "日当直・オンコール", "duties": ["day", "ocday", "night", "emnight", "ocnight"],
+     "forbid_days": 3, "avoid_days": 5},
+    {"key": "ect", "name": "ECT", "duties": ["ect"], "forbid_days": 1, "avoid_days": 4},
+    {"key": "ampm", "name": "平日日直", "duties": ["am", "pm"], "forbid_days": 1, "avoid_days": 2}
+  ],
+  "leader": {"duty": "ect", "column": "ect_leader", "team": "team", "sheet_days": ["水", "木"]},
+  "weekly_slots": ["AM", "PM", "当直"],
+  "sheet": [
+    {"name": "午前日直", "duties": ["am", "day"], "width": 71},
+    {"name": "午後日直", "duties": ["pm", "day"], "width": 64},
+    {"name": "A当直", "duties": ["night", "emnight"], "width": 86},
+    {"name": "B当直", "duties": [], "width": 145},
+    {"name": "日直OC", "duties": ["ocday"], "width": 47},
+    {"name": "当直OC", "duties": ["ocnight"], "width": 55},
+    {"name": "ECT", "duties": [], "width": 59},
+    {"name": "", "duties": ["ect"], "width": 59}
+  ]
+}

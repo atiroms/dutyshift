@@ -1,17 +1,20 @@
 
+"""The 回答状況 step: who has answered the survey, reminders, closing it, and turning the answers into
+the availability matrix the optimizer works from (availability.csv: one row per slot, one column
+per doctor, 0 不可 / 1 可 / 2 希望). Reads either survey script/form.py makes."""
 import base64
 from email.mime.text import MIMEText
 import numpy as np, pandas as pd
-import datetime
-from script.helper import read_form_response, read_member, load_email_template, load_drive_config, duty_jpn_labels
+from script.helper import read_form_response, read_member, active_members, load_email_template, load_drive_config
 from script.check import check_availability_duty, check_availability_member
-from script.parameter import str_email_button_html, dict_duty_info
+from script.parameter import str_email_button_html, dict_jpnday
 from script.drive_io import (
-    get_services, prep_drive_paths, read_csv, write_csv, read_json, check_form_exists, find_file_id,
+    get_services, prep_drive_paths, read_csv, write_csv, read_json, check_form_exists, find_file_id, month_folder_path,
     SCOPE_DRIVE_FORMS_GMAIL, n_retry_api,
 )
 from script.progress import format_local
-from script.form import form_filename
+from script.form import form_filename, weekly_label
+from script.rules import month_rules, as_flag
 from script.webform import (
     read_webform_spec, read_webform_responses, read_webform_tokens, draft_personal_emails, member_url, norm_id_member, survey_base_url,
     set_webform_closed, FILENAME_INDEX,
@@ -38,10 +41,7 @@ def _set_survey_closed(services, id_config, year_plan, month_plan, spec_webform,
 
 
 def _form_path(year_plan, month_plan):
-    # Matches the "dutyshift/result/<year>/<month>/form_<yyyymm>" convention prepare_form
-    # creates the form under.
-    return ('/dutyshift/result/' + str(year_plan) + '/' + str(month_plan).zfill(2) + '/'
-            + form_filename(year_plan, month_plan))
+    return month_folder_path(year_plan, month_plan) + '/' + form_filename(year_plan, month_plan)
 
 
 def _which_survey(services, dp, year_plan, month_plan):
@@ -52,34 +52,33 @@ def _which_survey(services, dp, year_plan, month_plan):
     has_form = find_file_id(services.drive, dp.id_month, form_filename(year_plan, month_plan)) is not None
     if spec_webform is not None and has_form:
         raise RuntimeError(
-            'This month has both a web-app survey (webform.json) and a Google Form (' + form_filename(year_plan, month_plan)
-            + ') in its Drive folder -- trash the one not in use, then try again.')
+            'この月のフォルダに、個人ページの調査（webform.json）と Google Form（' + form_filename(year_plan, month_plan)
+            + '）の両方があります。使わないほうを Drive で削除してから、もう一度実行してください。')
     if spec_webform is None and not has_form:
         raise RuntimeError('この月の希望調査はまだ公開されていません（「調査」タブで公開します）。')
     return spec_webform, _form_path(year_plan, month_plan)
 
 
-def _read_responses(services, dp, year_plan, month_plan, dict_jpnday):
+def _read_responses(services, dp, rules, year_plan, month_plan):
     """Every response so far, whichever survey: (spec_webform, path_form, d_member, d_cal_duty,
     d_head, d_availability) -- d_head/d_availability row-aligned, one row per response (a
     Google Form may hold several per doctor; the web app holds each doctor's latest), d_head
     with a unixtime column added."""
-    d_member = read_member(services.drive, services.sheets, dp.id_config, year_plan, month_plan)
-    d_cal_duty = read_csv(services.drive, dp.id_month, 'duty.csv')
     spec_webform, path_form = _which_survey(services, dp, year_plan, month_plan)
+    d_member = read_member(services.drive, services.sheets, dp.id_config, year_plan, month_plan, rules)
+    d_cal_duty = read_csv(services.drive, dp.id_month, 'duty.csv')
     if spec_webform is not None:
-        d_head, d_availability = read_webform_responses(services.drive, dp.id_month, d_cal_duty, d_member)
+        d_head, d_availability = read_webform_responses(services.drive, dp.id_month, d_cal_duty, d_member, rules)
     else:
-        d_head, d_availability = _parse_form_responses(services, path_form, d_cal_duty, dict_jpnday)
-    d_head['unixtime'] = d_head['timestamp'].apply(
-        lambda x: datetime.datetime.strptime(x, '%Y-%m-%dT%H:%M:%S.%fZ').timestamp())
+        d_head, d_availability = _parse_form_responses(services, path_form, d_cal_duty, rules)
+    d_head['unixtime'] = [pd.Timestamp(t).timestamp() for t in d_head['timestamp']]
     return spec_webform, path_form, d_member, d_cal_duty, d_head, d_availability
 
 
 def _targets(spec_webform, d_member):
     """The doctors this month's survey asks: the web app's spec members, or (Google Form) every
     active doctor. DataFrame id_member/name_jpn_full/email."""
-    d = d_member.loc[d_member['active'] == True, ['id_member', 'name_jpn_full', 'email']].copy()
+    d = active_members(d_member)[['id_member', 'name_jpn_full', 'email']]
     if spec_webform is not None:
         set_id = {norm_id_member(m['id_member']) for m in spec_webform['members']}
         d = d.loc[d['id_member'].map(norm_id_member).isin(set_id), :]
@@ -104,13 +103,13 @@ def _load_deadline(service_drive, id_month):
     return (read_json(service_drive, id_month, 'deadline.json', default=None) or {}).get('str_deadline')
 
 
-def survey_status(config, year_plan, month_plan, dict_jpnday):
+def survey_status(config, year_plan, month_plan):
     """Read-only: who has answered so far. {'mode': 'webapp'|'form', 'is_open', 'deadline',
     'rows': [{'id_member', 'name', 'answered', 'submitted_at', 'n_want', 'n_ng', 'request'}],
     'n_target', 'n_answer'} -- one row per doctor the survey asks, latest answer each."""
     services = get_services(config, SCOPE_DRIVE_FORMS_GMAIL)
     dp = prep_drive_paths(config, services, year_plan, month_plan, prefix_dir='', make_data_dir=False)
-    spec_webform, path_form, d_member, _, d_head, d_availability = _read_responses(services, dp, year_plan, month_plan, dict_jpnday)
+    spec_webform, path_form, d_member, _, d_head, d_availability = _read_responses(services, dp, month_rules(dp), year_plan, month_plan)
 
     dict_latest = {}
     for i in d_head.sort_values('unixtime').index:
@@ -142,13 +141,13 @@ def set_survey_open(config, year_plan, month_plan, is_open):
     _set_survey_closed(services, dp.id_config, year_plan, month_plan, spec_webform, path_form, not is_open)
 
 
-def draft_reminder(config, year_plan, month_plan, dict_jpnday):
+def draft_reminder(config, year_plan, month_plan):
     """Draft (never send) a reminder to the doctors who haven't answered yet: one personal draft
     each with their own URL (web app), or one Bcc'd draft (Google Form). Wording from
     dutyshift/template/reminder.json; deadline the one "Ask" saved. Leaves the survey as it is."""
     services = get_services(config, SCOPE_DRIVE_FORMS_GMAIL)
     dp = prep_drive_paths(config, services, year_plan, month_plan, prefix_dir='', make_data_dir=False)
-    spec_webform, path_form, d_member, _, d_head, _ = _read_responses(services, dp, year_plan, month_plan, dict_jpnday)
+    spec_webform, path_form, d_member, _, d_head, _ = _read_responses(services, dp, month_rules(dp), year_plan, month_plan)
     str_deadline = _load_deadline(services.drive, dp.id_month)
     if not str_deadline:
         raise RuntimeError('回答締切が記録されていません（「調査」タブで公開したときに保存されます）。')
@@ -162,7 +161,7 @@ def draft_reminder(config, year_plan, month_plan, dict_jpnday):
         print('全員が回答済みです。リマインダーは作成しません。')
         return
     print('未回答:', ', '.join(d_missing['name_jpn_full']))
-    id_template = dp.cache.get_or_create(services.drive, 'dutyshift/template')
+    dict_field = {'deadline': str_deadline, 'year': year_plan, 'month': month_plan}
 
     if spec_webform is not None:
         url_base = survey_base_url(load_drive_config(services.drive, dp.id_config))
@@ -170,28 +169,31 @@ def draft_reminder(config, year_plan, month_plan, dict_jpnday):
         d_missing['token'] = d_missing['id_member'].map(norm_id_member).map(dict_token)
         l_name_no_url = d_missing.loc[d_missing['token'].isna(), 'name_jpn_full'].tolist()
         if l_name_no_url:
-            print('[WARNING] No survey URL was issued to (re-run "Ask" to issue one):', ', '.join(l_name_no_url))
+            print('[注意] 個人ページの URL がない先生（「調査」タブで公開し直すと発行されます）: ' + '、'.join(l_name_no_url))
         d_missing = d_missing.loc[~d_missing['token'].isna(), :].copy()
         d_missing['name'] = d_missing['name_jpn_full']
         d_missing['url'] = [member_url(url_base, token) for token in d_missing['token']]
-        draft_personal_emails(services, id_template, 'reminder', d_missing, str_deadline)
+        draft_personal_emails(services, dp.id_template, 'reminder', d_missing, **dict_field)
     else:
-        l_mail_missing = [m for m in d_missing['email'].tolist() if isinstance(m, str) and m]
+        l_mail_missing = [m for m in d_missing['email'] if m]
+        if not l_mail_missing:
+            print('未回答の先生のメールアドレスがないため、リマインダーは作成しません。')
+            return
         id_form = check_form_exists(services.drive, path_form)
         str_responder_uri = services.forms.forms().get(formId=id_form).execute(num_retries=n_retry_api).get('responderUri')
-        dict_email = load_email_template(services.drive, id_template, 'reminder')
+        dict_email = load_email_template(services.drive, dp.id_template, 'reminder')
         str_button = str_email_button_html.format(url=str_responder_uri, label=dict_email['button_label'])
-        str_body = dict_email['body'].format(button=str_button, deadline=str_deadline)
+        str_body = dict_email['body'].format(button=str_button, **dict_field)
         message = MIMEText(str_body, 'html')
         message['bcc'] = ', '.join(l_mail_missing)
-        message['subject'] = dict_email['subject'].format(deadline=str_deadline)
+        message['subject'] = dict_email['subject'].format(**dict_field)
         str_raw = base64.urlsafe_b64encode(message.as_bytes()).decode()
         services.gmail.users().drafts().create(userId='me', body={'message': {'raw': str_raw}}).execute()
         print('リマインダーの下書きを作成しました（宛先 {} 名、Bcc、未送信）。'.format(len(l_mail_missing)))
-    print('Done')
+    print('完了しました。')
 
 
-def collect_availability(config, year_plan, month_plan, dict_jpnday):
+def collect_availability(config, year_plan, month_plan):
     """Close the survey, then read its answers into availability.csv & co. Closing first makes
     what's collected final: nobody can change an answer afterwards and believe it counts.
     set_survey_open(..., True) reopens it if needed (e.g. to take a late answer, then collect
@@ -199,189 +201,125 @@ def collect_availability(config, year_plan, month_plan, dict_jpnday):
     print('[1/3] 回答の受付を締め切っています...')
     services = get_services(config, SCOPE_DRIVE_FORMS_GMAIL)
     dp = prep_drive_paths(config, services, year_plan, month_plan, prefix_dir='clct')
+    rules = month_rules(dp)
     spec_webform, path_form = _which_survey(services, dp, year_plan, month_plan)
     _set_survey_closed(services, dp.id_config, year_plan, month_plan, spec_webform, path_form, True)
 
     print('[2/3] 回答を読み込んでいます...')
-    spec_webform, path_form, d_member, d_cal_duty, d_availability_head, d_availability = \
-        _read_responses(services, dp, year_plan, month_plan, dict_jpnday)
-    dict_l_availability = dict.fromkeys(d_availability.columns)
+    spec_webform, path_form, d_member, d_cal_duty, d_head, d_answer = _read_responses(services, dp, rules, year_plan, month_plan)
+    l_missing = [name for name in _targets(spec_webform, d_member)['name_jpn_full'] if name not in set(d_head['name_jpn_full'])]
+    if l_missing:
+        print('未回答のまま締め切った先生: ' + '、'.join(l_missing))
 
-    # Check missing members
-    l_member_ans = list(set(d_availability_head['name_jpn_full'].tolist()))
-    l_member_missing = [m for m in _targets(spec_webform, d_member)['name_jpn_full'] if m not in l_member_ans]
-    str_member_missing = ', '.join(l_member_missing)
-    l_mail_missing = d_member[d_member['name_jpn_full'].isin(l_member_missing)]['email'].tolist()
-    str_mail_missing = ', '.join(str(m) for m in l_mail_missing)
+    # Each doctor's latest answer. info.csv: what they answered besides the calendar;
+    # d_availability: one row per slot asked about, one column per doctor, NaN where there is no
+    # answer
+    dict_id = dict(zip(d_member['name_jpn_full'], d_member['id_member']))
+    d_head = d_head.assign(id_member=d_head['name_jpn_full'].map(dict_id)).dropna(subset=['id_member'])
+    d_head = d_head.sort_values('unixtime', kind='stable').drop_duplicates('id_member', keep='last').sort_values('id_member')
+    d_info = d_head[['id_member', 'name_jpn_full'] + list(rules.questions) + ['request']].astype({'id_member': int}).reset_index(drop=True)
+    d_availability = d_answer.loc[d_head.index].T
+    d_availability.columns = d_info['id_member'].tolist()
 
-    # Concatenate
-    d_availability = pd.concat([d_availability_head, d_availability], axis=1)
-    d_availability = pd.merge(d_availability, d_member[['name_jpn_full', 'id_member']], on='name_jpn_full')
+    d_request = d_info.loc[~d_info['request'].isna()]
+    if len(d_request):
+        print('ご意見・ご要望:')
+        for name, request in zip(d_request['name_jpn_full'], d_request['request']):
+            print('  {}: {}'.format(name, request))
+    dict_row = {int(m['id_member']): m for _, m in d_member.iterrows()}
+    for key in (k for k in rules.questions if k in rules.qualification):   # asked about, and in the roster too
+        q = rules.questions[key]
+        for id_member, answer in zip(d_info['id_member'], d_info[key]):
+            if not pd.isna(answer) and bool(answer) != as_flag(dict_row[id_member][key]):
+                print('[確認] {} の「{}」が、回答では「{}」、名簿では「{}」です（割当には名簿を使います）。'.format(
+                    dict_row[id_member]['name_jpn_full'], q['label'], *[q['yes'] if flag else q['no'] for flag in (answer, not answer)]))
 
-    # Pick up newest of each member
-    l_id_member = sorted(list(set(d_availability['id_member'].tolist())))
-    l_d_availability = []
-    for id_member in l_id_member:
-        d_availability_temp = d_availability[d_availability['id_member'] == id_member]
-        d_availability_temp = d_availability_temp.sort_values(by=['unixtime'], ascending=False)
-        d_availability_temp = d_availability_temp.iloc[0]
-        l_d_availability.append(d_availability_temp)
-    d_availability = pd.DataFrame(l_d_availability)
-
-    # Index
-    d_availability.index = d_availability['id_member'].tolist()
-    d_info = d_availability[['id_member','name_jpn_full','designation','assign_twice', 'request']].copy()
-    d_availability = d_availability[['id_member','name_jpn_full'] + list(dict_l_availability.keys())]
-
-    # Print missing
-    if len(l_member_missing) > 0:
-        print('未回答のまま締め切った先生:', str_member_missing)
-
-    # Print info
-    d_info_print = d_info.loc[~d_info['request'].isna(), :]
-    if len(d_info_print) > 0:
-        print('Requests:')
-        for index, row in d_info_print.iterrows():
-            print(row['name_jpn_full'], row['request'])
-
-    # Print designation inconsistency
-    for member in d_info['id_member'].tolist():
-        designation_form = d_info.loc[d_info['id_member'] == member, 'designation'].tolist()[0]
-        if ~np.isnan(designation_form):
-            designation_src = d_member.loc[d_member['id_member'] == member, 'designation'].tolist()[0]
-            if designation_form != designation_src:
-                print('Inconsistent designation status, ID:', member, designation_form, designation_src)
-
-    d_availability.set_index('id_member', inplace=True)
-    d_availability.drop(['name_jpn_full'], axis=1, inplace=True)
-    d_availability = d_availability.T
-
-    d_availability.columns = [int(col) for col in d_availability.columns]
-
-    # ECT: only its candidates' answers count, and a candidate whose page had no ECT slots (made
-    # one after the survey was published) is unavailable -- said out loud, since they couldn't
-    # have answered.
-    has_ect = 'ect' in d_cal_duty['duty'].tolist()
-    if has_ect:
-        l_date_duty_ect = [date_duty for date_duty in d_availability.index if date_duty.endswith('_ect')]
-        dict_ect = {int(i): name for i, name in d_member.loc[d_member['ect_subleader'] == True, ['id_member', 'name_jpn_full']].to_numpy()}
-        d_availability.loc[l_date_duty_ect, [i for i in d_availability.columns if i not in dict_ect]] = np.nan
-        l_no_ect = [i for i in d_availability.columns if i in dict_ect and d_availability.loc[l_date_duty_ect, i].isna().any()]
-        if l_no_ect:
-            print('[注意] ECT当番の回答がないため、その枠を「不可」として扱う先生:', ', '.join(dict_ect[i] for i in l_no_ect))
+    # Only answers about duties a doctor may take as the roster is now count: a Google Form asks by
+    # section, and a title or qualification may have changed since the web app's page was made
+    dict_duty = {id_member: set(rules.member_duties(dict_row[id_member])) for id_member in d_availability.columns}
+    d_slot = read_csv(services.drive, dp.id_month, 'date_duty.csv')
+    l_asked = set(d_cal_duty['duty'])
+    for duty in l_asked:
+        l_key = [key for key in d_availability.index if key.endswith('_' + duty)]
+        d_availability.loc[l_key, [m for m in d_availability.columns if duty not in dict_duty[m]]] = np.nan
 
     # Ratio of available members
-    d_availability_ratio = pd.DataFrame(index=d_availability.index, columns=['total','available','ratio'])
-    d_availability_ratio['total'] = d_availability.count(axis=1)
-    d_availability_ratio['available'] = d_availability.replace(2,1).sum(axis=1)
-    d_availability_ratio['ratio'] = d_availability_ratio['available'] / d_availability_ratio['total']
+    d_ratio = pd.DataFrame({'total': d_availability.count(axis=1), 'available': (d_availability > 0).sum(axis=1)})
+    d_ratio['ratio'] = d_ratio['available'] / d_ratio['total']
 
-    d_date_duty = read_csv(services.drive, dp.id_month, 'date_duty.csv')
-    d_availability.fillna(0, inplace=True)
-    if not has_ect:
-        # The survey didn't ask about ECT (Google Form, or a web-app month from before it did):
-        # take the same day's 'am' answer.
-        l_date_ect = d_date_duty.loc[d_date_duty['duty'] == 'ect', 'date'].tolist()
-        d_availability_ect = d_availability.loc[[str(date_ect) + '_am' for date_ect in l_date_ect], :]
-        d_availability_ect.index = ([str(date_ect) + '_ect' for date_ect in l_date_ect])
-        d_availability = pd.concat([d_availability, d_availability_ect], axis=0)
-    d_availability = d_availability.loc[d_date_duty['date_duty'], :]
-    l_member = [col for col in d_availability.columns.to_list() if col != 'date_duty']
-    d_availability = d_availability[l_member]
+    # Anything without an answer counts as 不可. That is normal for slots a doctor isn't asked about;
+    # say so for the others: a page that didn't have the slot, say, because the doctor became a
+    # candidate for the duty, or the survey was published again, after they answered.
+    l_blank = [(m, duty) for m in d_availability.columns for duty in rules.sort_duties(dict_duty[m] & l_asked)
+               if d_availability.loc[[key for key in d_availability.index if key.endswith('_' + duty)], m].isna().any()]
+    if l_blank:
+        print('[注意] 回答のない枠があり、その枠を「不可」として扱う先生: ' + '、'.join(
+            '{}（{}）'.format(dict_row[m]['name_jpn_full'], '・'.join(rules.label[duty] for m_blank, duty in l_blank if m_blank == m))
+            for m in dict.fromkeys(m for m, _ in l_blank)))
+    d_availability = d_availability.fillna(0)
 
-    # Availability per duty and availability per member
-    d_availability_duty = check_availability_duty(d_member, d_availability)
-    d_availability_member = check_availability_member(d_member, d_availability)
+    # Duties the survey didn't ask about (Google Form, or a web-app month from before it did): the
+    # answer for the duty they go by on the same day, e.g. 午前日直 for ECT当番
+    l_copy, l_unknown = [], []
+    for date, duty in zip(d_slot['date'], d_slot['duty']):
+        source = '{}_{}'.format(date, rules.duty[duty]['form_same_as']) if duty in rules.duty and duty not in l_asked else None
+        if source in d_availability.index:
+            l_can = [duty in dict_duty[m] for m in d_availability.columns]
+            l_copy.append(d_availability.loc[source].where(l_can, 0).rename('{}_{}'.format(date, duty)))
+        elif source is not None:
+            l_unknown.append(rules.slot_label(month_plan, '{}_{}'.format(date, duty)))
+    if l_copy:
+        d_availability = pd.concat([d_availability, pd.DataFrame(l_copy)])
+    if l_unknown:
+        print('[注意] 調査でたずねていないため、全員「不可」として扱う枠: ' + '、'.join(l_unknown))
+    d_availability = d_availability.reindex(d_slot['date_duty']).fillna(0).rename_axis(None)
 
     print('[3/3] 結果を保存しています...')
     for id_folder in dp.l_id_write:
         write_csv(services.drive, id_folder, 'availability.csv', d_availability, index=True)
-        write_csv(services.drive, id_folder, 'availability_ratio.csv', d_availability_ratio, index=True)
+        write_csv(services.drive, id_folder, 'availability_ratio.csv', d_ratio, index=True)
         write_csv(services.drive, id_folder, 'info.csv', d_info, index=False)
         write_csv(services.drive, id_folder, 'member.csv', d_member, index=False)
-        write_csv(services.drive, id_folder, 'availability_duty.csv', d_availability_duty, index=True)
-        write_csv(services.drive, id_folder, 'availability_member.csv', d_availability_member, index=False)
-
-    print('Done')
-    return str_member_missing, str_mail_missing, d_availability, d_info, d_member
+        write_csv(services.drive, id_folder, 'availability_duty.csv', check_availability_duty(d_member, d_availability), index=True)
+        write_csv(services.drive, id_folder, 'availability_member.csv', check_availability_member(d_member, d_availability), index=False)
+    print('完了しました。')
 
 
-def _parse_form_responses(services, path_form, d_cal_duty, dict_jpnday):
+def _parse_form_responses(services, path_form, d_cal_duty, rules):
     """Google Form responses as (d_head, d_availability), row-aligned, one row per response:
-    d_head has name_jpn_full/timestamp/designation/assign_twice/request, d_availability one
-    0/1/2/NaN column per date_duty (weekly pattern applied, then per-date answers on top).
-    script/webform.py::read_webform_responses returns the same shape for the web app."""
-    dict_duty_jpn = duty_jpn_labels(dict_duty_info)
-    d_availability_src = read_form_response(services, path_form)
-    l_col = d_availability_src.columns.tolist()
+    d_head has name_jpn_full, timestamp, request and one True/False/NaN column per question,
+    d_availability one 0/1/2/NaN column per date_duty (weekly pattern applied, then per-date
+    answers on top). script/webform.py::read_webform_responses returns the same shape for the web
+    app."""
+    d_src = read_form_response(services, path_form)
+    l_col = d_src.columns.tolist()
 
-    # Collect weekly pattern
-    dict_l_weekly = {}
-    for key_day, item_day in dict_jpnday.items():
-        for key_duty, item_duty in dict_duty_jpn.items():
-            col_dayduty = item_day + '　' + item_duty
-            l_col_dayduty = [idx_col for idx_col, col in enumerate(l_col) if ('[' + col_dayduty + ']') in col]
-            if len(l_col_dayduty) > 0:
-                s_availability = pd.Series(np.nan, index=d_availability_src.index)
-                for idx_col in l_col_dayduty:
-                    # combine_first keeps s_availability wherever this column's answer isn't one
-                    # of 不可/可/希望 (e.g. left blank), overwriting it only where recognized --
-                    # same as the old per-cell if/elif it replaces.
-                    s_availability = d_availability_src.iloc[:, idx_col].map(_DICT_AVAILABILITY_CODE).combine_first(s_availability)
-                dict_l_weekly[str(key_day) + '_' + key_duty] = s_availability.tolist()
-    d_weekly = pd.DataFrame(dict_l_weekly)
+    def answers(match, dict_code):
+        """One value per response: what it gave in any of the columns matching (every section of the
+        form has its own), NaN if left blank."""
+        s_value = pd.Series(np.nan, index=d_src.index, dtype=object)
+        for idx_col in [idx_col for idx_col, col in enumerate(l_col) if match(col)]:
+            # combine_first keeps s_value wherever this column's answer isn't one of dict_code's
+            # (e.g. left blank), overwriting it only where recognized.
+            s_value = d_src.iloc[:, idx_col].map(dict_code).combine_first(s_value)
+        return s_value
 
-    # Apply weekly pattern to list of date_duty
-    dict_l_availability = {}
-    for _, row in d_cal_duty.iterrows(): # Iterate over date_duty's
-        title_date_duty = row['title_date_duty']
-        date_duty = str(row['date']) + '_' + row['duty']
-        #l_col_date_duty = [idx_col for col in l_col if ('[' + title_date_duty + ']') in col]
-        l_col_date_duty = [idx_col for idx_col, col in enumerate(l_col) if ('[' + title_date_duty + ']') in col]
-        day = row['wday']
-        duty = row['duty']
-        holiday_wday = row['holiday_wday']
-        # Apply weekly pattern
-        if not holiday_wday:
-            s_availability = d_weekly[str(day) + '_' + duty]
-        else:
-            s_availability = pd.Series(np.nan, index=d_availability_src.index)
-        # Apply irregular pattern (an explicit per-date override wins over the weekly pattern
-        # wherever it's answered -- see the combine_first comment above)
-        for idx_col in l_col_date_duty: # Iterate over columns of specific date_duty in columns of d_availability_src
-            s_availability = d_availability_src.iloc[:, idx_col].map(_DICT_AVAILABILITY_CODE).combine_first(s_availability)
-        dict_l_availability[date_duty] = s_availability.tolist()
+    # A weekday's answer, then an explicit per-date one over it wherever there is one. The weekly
+    # pattern doesn't cover weekday holidays.
+    dict_weekly = {(wday, duty): answers(lambda col: '[' + weekly_label(rules, wday, duty) + ']' in col, _DICT_AVAILABILITY_CODE)
+                   for wday in dict_jpnday for duty in rules.l_duty}
+    dict_availability = {}
+    for _, row in d_cal_duty.iterrows():
+        s_value = answers(lambda col: '[' + row['title_date_duty'] + ']' in col, _DICT_AVAILABILITY_CODE)
+        if not row['holiday_wday'] and (row['wday'], row['duty']) in dict_weekly:
+            s_value = s_value.combine_first(dict_weekly[row['wday'], row['duty']])
+        dict_availability['{}_{}'.format(row['date'], row['duty'])] = s_value.astype(float)
+    d_availability = pd.DataFrame(dict_availability, index=d_src.index)
 
-    d_availability = pd.DataFrame(dict_l_availability)
-
-    d_availability_head = d_availability_src[['お名前（敬称略）', 'Timestamp']].copy()
-    d_availability_head.columns = ['name_jpn_full', 'timestamp']
-
-    # Designation
-    l_designation = [np.nan] * d_availability_src.shape[0]
-    for idx_col in [idx_col for idx_col, col in enumerate(l_col) if '指定医' in col]:
-        l_designation_src = d_availability_src.iloc[:, idx_col].tolist()
-        for idx, designation_src in enumerate(l_designation_src):
-            if designation_src == '指定医':
-                l_designation[idx] = True
-            elif designation_src == '非指定医':
-                l_designation[idx] = False
-    d_availability_head['designation'] = l_designation
-
-    # Two assignments per month
-    l_assign_twice = [np.nan] * d_availability_src.shape[0]
-    col = [col for col in l_col if '月2回' in col][0]
-    l_assign_twice_src = d_availability_src[col].tolist()
-    for idx, assign_twice_src in enumerate(l_assign_twice_src):
-        if assign_twice_src == '可':
-            l_assign_twice[idx] = True
-        elif assign_twice_src == '不可':
-            l_assign_twice[idx] = False
-    d_availability_head['assign_twice'] = l_assign_twice
-
-    # Request
-    col = [col for col in l_col if 'ご要望' in col][0]
-    l_request = d_availability_src[col].tolist()
-    d_availability_head['request'] = l_request
-
-    return d_availability_head, d_availability
+    d_head = d_src[['お名前（敬称略）', 'Timestamp']].copy()
+    d_head.columns = ['name_jpn_full', 'timestamp']
+    d_head['name_jpn_full'] = [str(name).replace('　', ' ') for name in d_head['name_jpn_full']]
+    for key, q in rules.questions.items():
+        d_head[key] = answers(lambda col: col == q['label'], {q['yes']: True, q['no']: False})
+    d_head['request'] = d_src[[col for col in l_col if 'ご要望' in col][0]]
+    return d_head, d_availability

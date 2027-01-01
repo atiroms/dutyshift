@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "template": {
+    "label": "当直2名（専門医1名以上）＋オンコール",
+    "note": "日直・当直は2名で、うち1名以上は専門医。休日の日直と当直は同じ先生。毎日オンコールの専門医を1名。"
+  },
+  "general": {"title": "○○科　日当直", "location": "○○病院"},
+  "duties": [
+    {"key": "day", "name": "日直", "short": "日直", "start": "08:30", "end": "17:15",
+     "staff": {"土": "2", "日": "2", "祝": "2"}, "need": {"specialist": 1}, "weekly": ["日中"]},
+    {"key": "night", "name": "当直", "short": "当直", "start": "17:15", "end": "32:30",
+     "staff": {"月": "2", "火": "2", "水": "2", "木": "2", "金": "2", "土": "2", "日": "2", "祝": "2"},
+     "need": {"specialist": 1}, "weekly": ["夜"]},
+    {"key": "oncall", "name": "オンコール", "short": "OC", "start": "08:30", "end": "32:30",
+     "staff": {"月": "1", "火": "1", "水": "1", "木": "1", "金": "1", "土": "1", "日": "1", "祝": "1"},
+     "require": ["specialist"], "weekly": ["日中", "夜"]}
+  ],
+  "qualifications": [
+    {"key": "specialist", "name": "専門医", "name_not": "専攻医"}
+  ],
+  "questions": [],
+  "titles": [
+    {"key": "senior", "section": "上級医", "duties": ["day", "night", "oncall"], "fulltime": true},
+    {"key": "resident", "section": "専攻医", "duties": ["day", "night"], "fulltime": true}
+  ],
+  "classes": [
+    {"key": "duty_total", "name": "日当直計", "duties": ["day", "night"]},
+    {"key": "duty_holiday", "name": "休日日当直", "duties": ["day", "night:hd"]},
+    {"key": "oncall", "name": "オンコール", "duties": ["oncall"]}
+  ],
+  "axes": [
+    {"key": "duty", "name": "日当直", "weights": {"day": 1, "night": 1}, "weight_month": 0.001, "weight_total": 0.01},
+    {"key": "holiday", "name": "休日日当直", "weights": {"day": 1, "night:hd": 1}, "weight_month": 0.001, "weight_total": 0.01},
+    {"key": "oncall", "name": "オンコール", "weights": {"oncall": 1}, "weight_month": 0.001, "weight_total": 0.01}
+  ],
+  "overlap": [
+    {"name": "休日の日直と、その日の当直", "same_day": ["day", "night"], "mode": "same"},
+    {"name": "当直と、翌日のオンコール", "same_day": ["night"], "next_day": ["oncall"], "mode": "avoid"}
+  ],
+  "close": [
+    {"key": "duty", "name": "日当直", "duties": ["day", "night"], "forbid_days": 3, "avoid_days": 5},
+    {"key": "oncall", "name": "オンコール", "duties": ["oncall"], "forbid_days": 2, "avoid_days": 3}
+  ],
+  "leader": null,
+  "weekly_slots": ["日中", "夜"],
+  "sheet": [
+    {"name": "日直", "duties": ["day"], "width": 170},
+    {"name": "当直", "duties": ["night"], "width": 170},
+    {"name": "オンコール", "duties": ["oncall"], "width": 100}
+  ]
+}

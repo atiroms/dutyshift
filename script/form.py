@@ -1,20 +1,20 @@
-
+"""The 調査 step: work out which duties the month has, publish the availability survey -- as the web
+app's personal pages (script/webform.py) or as a Google Form, built here -- and draft the
+announcement email(s). Duties, titles, sections and questions are the department's rules
+(script/rules.py); publishing also fixes them for the month (its own rules.json)."""
 import base64, traceback
 from email.mime.text import MIMEText
 import pandas as pd
 from script.helper import (
-    prep_calendar, build_weekly_pattern_rows,
-    generate_request_update_name_choices, generate_request_update_section_nav,
-    member_sheet_name, read_member, load_drive_config, load_email_template,
-    duty_order, duty_jpn_labels,
+    prep_calendar, generate_request_update_name_choices, generate_request_update_section_nav,
+    member_sheet_name, read_member, active_members, load_drive_config, load_email_template,
 )
-from script.parameter import (
-    str_email_button_html, dict_duty_info, dict_jpnday,
-    l_form_section, l_title_ask_designation, l_title_ask_assign_twice,
-)
+from script.parameter import str_email_button_html, dict_jpnday
 from script.drive_io import (
-    get_services, prep_drive_paths, write_csv, find_file_id, list_gsheet_tabs, SCOPE_DRIVE_FORMS_GMAIL, n_retry_api,
+    get_services, prep_drive_paths, write_csv, write_json, find_file_id, list_gsheet_tabs, SCOPE_DRIVE_FORMS_GMAIL,
+    n_retry_api,
 )
+from script.rules import HOLIDAY, month_rules, save_month_rules, validate
 from script.webform import publish_webform, read_webform_spec, draft_personal_emails, survey_base_url
 
 # Grid column choices, shared by every availability grid this module creates (weekly-pattern,
@@ -28,150 +28,132 @@ def form_filename(year_plan, month_plan):
     return 'form_' + str(year_plan) + str(month_plan).zfill(2)
 
 
-def prepare_form(config, year_plan, month_plan, l_holiday, l_date_ect_cancel, l_day_ect, day_em, l_week_em,
-                 dict_score_duty, dict_title_duty, dict_class_duty,
-                 str_deadline=None, mode='webapp'):
+def duty_table(rules, d_cal, d_slot, mode):
+    """duty.csv: the slots the survey asks about, in date order -- date, wday, duty, holiday_wday (a
+    holiday that isn't off every week), title_date_duty ("8/11(火・祝)当直"). A Google Form can only ask
+    by title, so there duties with a form_same_as (ones for particular doctors) are left out;
+    script/collect.py tells that by their absence from this file."""
+    dict_day = {int(day['date']): day for _, day in d_cal.iterrows()}
+    l_row = []
+    for date, day in dict_day.items():
+        for duty in rules.sort_duties(d_slot.loc[d_slot['date'] == date, 'duty'].tolist()):
+            if mode == 'webapp' or not rules.duty[duty]['form_same_as']:
+                l_row.append([date, int(day['wday']), duty, rules.day_kind(day['wday'], day['holiday']) == HOLIDAY,
+                              day['title_date'] + rules.label[duty]])
+    return pd.DataFrame(l_row, columns=['date', 'wday', 'duty', 'holiday_wday', 'title_date_duty'])
+
+
+def weekly_rows(rules, l_duty):
+    """What a Google Form section's weekly-pattern grid asks: [(wday, duty)] of these duties on the
+    weekdays they are regularly held."""
+    return [(wday, duty) for wday in dict_jpnday for duty in l_duty if rules.staff(duty, wday, False)]
+
+
+def weekly_label(rules, wday, duty):
+    """Its row title, e.g. '月　当直'."""
+    return dict_jpnday[wday] + '　' + rules.label[duty]
+
+
+def prepare_form(config, year_plan, month_plan, l_holiday, dict_date, str_deadline=None, mode='webapp'):
     """Build this month's availability survey and draft the announcement email(s).
 
+    l_holiday: the month's holidays (days off every week needn't be in it). dict_date: {duty: days
+    it is held on}, for the duties whose days are confirmed by hand; the others follow the rules.
     mode='webapp': publish webform.json for the Apps Script web app (script/webform.py) and draft
     one personal email per doctor carrying their own URL. mode='form': create a Google Form and
     draft one Bcc'd email to every active doctor (the original flow)."""
     if mode not in ('webapp', 'form'):
         raise ValueError("mode must be 'webapp' or 'form', got " + repr(mode))
-    dict_duty = duty_order(dict_duty_info)
-    # Only the web app can ask individual doctors (ECT当番's candidates) about ECT; the Google
-    # Form's sections are per title, so there it stays inferred from the 'am' answer. duty.csv
-    # listing 'ect' or not is how script/collect.py tells the two apart.
-    dict_duty_jpn = duty_jpn_labels(dict_duty_info, include_ect=(mode == 'webapp'))
 
-    print('[1/3] Preparing calendar and duty list...')
+    print('[1/3] 日程と枠を準備しています...')
     services = get_services(config, SCOPE_DRIVE_FORMS_GMAIL)
     dp = prep_drive_paths(config, services, year_plan, month_plan, prefix_dir='form')
-
-    # Prepare calendar and all duties of the month
-    d_cal, d_date_duty, s_cnt_duty, s_cnt_class_duty \
-        = prep_calendar(dp, l_holiday, l_day_ect, l_date_ect_cancel,
-                        day_em, l_week_em, year_plan, month_plan, dict_score_duty, dict_class_duty)
-
-    # Prepare calendar for google forms
-    d_cal['holiday_wday'] = [a and b for a, b in zip(d_cal['wday'].isin([0, 1, 2, 3, 4]).tolist(), d_cal['holiday'].tolist())]
-
-    l_cal_duty = []
-    for duty in dict_duty_jpn.keys():
-        d_cal_duty = d_cal.loc[d_cal[duty] == True, ['date', 'title_date', 'wday', 'holiday_wday']].copy()
-        d_cal_duty['duty'] = duty
-        l_cal_duty.append(d_cal_duty)
-    d_cal_duty = pd.concat(l_cal_duty, axis=0)
-    d_cal_duty['duty_sort'] = d_cal_duty['duty'].map(dict_duty)
-    d_cal_duty = d_cal_duty.sort_values(by=['date', 'duty_sort'])
-    d_cal_duty.index = range(len(d_cal_duty))
-
-    d_cal_duty['duty_jpn'] = d_cal_duty['duty'].map(dict_duty_jpn)
-    d_cal_duty['title_date_duty'] = d_cal_duty['title_date'] + d_cal_duty['duty_jpn']
-
-    d_cal_duty = d_cal_duty[['date', 'wday', 'duty', 'holiday_wday','title_date_duty']]
-
-    # Per-title date_duty lists (unchanged -- kept purely for duty.csv/form.csv, and independent
-    # of how script/parameter.py::l_form_section groups titles into Google Form sections below).
-    dict_l_form = {}
-    for title in dict_title_duty.keys():
-        l_duty_title = dict_title_duty[title]
-        l_date_duty_holiday = d_cal_duty.loc[d_cal_duty['duty'].isin(l_duty_title) & d_cal_duty['holiday_wday'], 'title_date_duty'].tolist()
-        l_date_duty = d_cal_duty.loc[d_cal_duty['duty'].isin(l_duty_title) & ~d_cal_duty['holiday_wday'], 'title_date_duty'].tolist()
-        if len(l_date_duty_holiday) > 0:
-            dict_l_form[title + '_holiday'] = l_date_duty_holiday
-        if len(l_date_duty) > 0:
-            dict_l_form[title + '_others'] = l_date_duty
-    d_form = pd.DataFrame(dict([(key, pd.Series(l_form)) for key, l_form in dict_l_form.items() ]))
-    # Save data
-    for id_folder in dp.l_id_write:
-        write_csv(services.drive, id_folder, 'duty.csv', d_cal_duty, index=False)
-        write_csv(services.drive, id_folder, 'form.csv', d_form, index=False)
-
-    # Create this month's Google form by copying the empty, settings-only template form on Drive
-    # (see the copy below for why a copy rather than forms.create) and building every question
-    # into it with batchUpdate. Every item id the API hands back is only known after that
-    # batchUpdate executes, and per-section "go to the closing survey section" navigation can
-    # only be attached to a choice question's option (there's no unconditional per-section
-    # default), so this happens in two passes: create every item first, then wire up navigation
-    # once the real item ids exist.
-    print('[2/3] ' + ('Publishing web-app survey...' if mode == 'webapp' else 'Creating Google Form...'))
-    id_config = dp.id_config
+    rules = month_rules(dp, publish=True)
+    l_error = [text for level, text in validate(rules.data) if level == 'error']
+    if l_error:
+        raise RuntimeError('設定に誤りがあるため、調査を公開できません。「設定」タブで直してください。\n' + '\n'.join(l_error))
 
     # This month's config/member tab must already exist: the "名簿" tab (script/roster.py::
     # prepare_roster) creates it from the previous month and checks it, so new or departing
     # doctors can be fixed *before* the survey decides who gets asked. Ask no longer copies it
     # forward itself -- that left no moment to edit the roster before it was used.
     name_tab = member_sheet_name(year_plan, month_plan)
-    if name_tab not in list_gsheet_tabs(services.sheets, services.drive, id_config, 'member'):
+    if name_tab not in list_gsheet_tabs(services.sheets, services.drive, dp.id_config, 'member'):
         raise RuntimeError('名簿に ' + name_tab + ' タブがありません。先に「名簿」タブで名簿を用意してください。')
+    d_member = read_member(services.drive, services.sheets, dp.id_config, year_plan, month_plan, rules)
 
-    # config/member is required, not best-effort, here: back when the form's questions came from
-    # the template there was fallback content for the name dropdown, and now there is none --
-    # without the roster the form has no way to route a respondent to their own section, so a
-    # read failure should abort form creation rather than silently produce an unusable form.
-    d_member = read_member(services.drive, services.sheets, id_config, year_plan, month_plan)
+    # From here on the month goes by these rules, whatever happens to the standard ones
+    for id_folder in dp.l_id_write:
+        save_month_rules(services.drive, id_folder, rules.data, rules.month_only)
+    d_cal, d_slot = prep_calendar(dp, rules, l_holiday, dict_date, year_plan, month_plan)
+    d_cal_duty = duty_table(rules, d_cal, d_slot, mode)
+    # The same, per title: what its doctors are asked on weekday holidays and on other days
+    dict_l_form = {}
+    for title in rules.title:
+        d_title = d_cal_duty.loc[d_cal_duty['duty'].isin(rules.section_duties([title]))]
+        for suffix, d in (('_holiday', d_title.loc[d_title['holiday_wday']]), ('_others', d_title.loc[~d_title['holiday_wday']])):
+            if len(d) > 0:
+                dict_l_form[title + suffix] = pd.Series(d['title_date_duty'].tolist())
+    for id_folder in dp.l_id_write:
+        write_csv(services.drive, id_folder, 'duty.csv', d_cal_duty, index=False)
+        write_csv(services.drive, id_folder, 'form.csv', pd.DataFrame(dict_l_form), index=False)
 
+    print('[2/3] ' + ('個人ページを公開しています...' if mode == 'webapp' else 'Google Form を作成しています...'))
     if mode == 'webapp':
         if find_file_id(services.drive, dp.id_month, form_filename(year_plan, month_plan)):
-            print('[WARNING] A Google Form for this month also exists -- delete it, or "Collect" will refuse to guess which survey to read.')
-        url_base = survey_base_url(load_drive_config(services.drive, id_config))
-        _, d_link = publish_webform(services, dp, url_base, year_plan, month_plan,
+            print('[注意] この月には Google Form もあります。使わないほうを Drive で削除してください（どちらの回答を読むか決められません）。')
+        url_base = survey_base_url(load_drive_config(services.drive, dp.id_config))
+        _, d_link = publish_webform(services, dp, rules, url_base, year_plan, month_plan,
                                     d_cal, d_cal_duty, d_member, str_deadline)
     else:
         if read_webform_spec(services.drive, dp.id_month) is not None:
-            print('[WARNING] This month also has a web-app survey (webform.json) -- delete it, or "Collect" will refuse to guess which survey to read.')
-        str_responder_uri = _create_google_form(services, dp, year_plan, month_plan, d_cal_duty, d_member, dict_title_duty)
+            print('[注意] この月には個人ページの調査（webform.json）もあります。使わないほうを Drive で削除してください（どちらの回答を読むか決められません）。')
+        str_responder_uri = _create_google_form(services, dp, rules, year_plan, month_plan, d_cal_duty, d_member)
+    # For the reminder and the 回答状況 tab (script/collect.py)
+    if str_deadline:
+        write_json(services.drive, dp.id_month, 'deadline.json', {'str_deadline': str_deadline})
 
     ###############################################################################
     # Draft (never send) a notification email to active doctors. Best-effort and isolated from
     # everything above -- a Gmail error here (e.g. an insufficient-scope error) must not turn an
     # otherwise-successful form creation into a reported failure.
     ###############################################################################
-    print('[3/3] Drafting notification email...')
+    print('[3/3] 案内メールの下書きを作成しています...')
+    dict_field = {'deadline': str_deadline, 'year': year_plan, 'month': month_plan}
     try:
         if not str_deadline:
-            print('No response deadline set -- skipping notification email draft.')
+            print('回答締切がないため、案内メールは作成しません。')
         elif mode == 'webapp':
-            id_template = dp.cache.get_or_create(services.drive, 'dutyshift/template')
-            draft_personal_emails(services, id_template, 'announce', d_link, str_deadline)
+            draft_personal_emails(services, dp.id_template, 'announce', d_link, **dict_field)
         else:
-            # Reuse the roster read above (used to build the name dropdown) -- nothing between
-            # there and here can have changed it.
-            d_member_active = d_member.loc[d_member['active'] == True, :]
-            l_email_active = [email for email in d_member_active['email'].tolist()
-                              if isinstance(email, str) and email.strip()]
-            n_missing_email = len(d_member_active) - len(l_email_active)
-            if n_missing_email > 0:
-                print('[WARNING]', n_missing_email, 'active doctor(s) have no email on file -- excluded from the draft.')
+            d_active = active_members(d_member)
+            l_email_active = [email for email in d_active['email'] if email]
+            if len(l_email_active) < len(d_active):
+                print('[注意] メールアドレスがないため、宛先に入れなかった先生: ' + '、'.join(d_active.loc[d_active['email'] == '', 'name_jpn_full']))
 
             if len(l_email_active) == 0:
-                print('No active doctors with an email on file -- skipping notification email draft.')
+                print('メールアドレスのある先生がいないため、案内メールは作成しません。')
             else:
-                id_template = dp.cache.get_or_create(services.drive, 'dutyshift/template')
-                dict_email = load_email_template(services.drive, id_template, 'announce')
+                dict_email = load_email_template(services.drive, dp.id_template, 'announce')
                 str_button = str_email_button_html.format(url=str_responder_uri, label=dict_email['button_label'])
-                str_body = dict_email['body'].format(button=str_button, deadline=str_deadline)
+                str_body = dict_email['body'].format(button=str_button, **dict_field)
                 message = MIMEText(str_body, 'html')
                 message['bcc'] = ', '.join(l_email_active)
-                message['subject'] = dict_email['subject'].format(deadline=str_deadline)
+                message['subject'] = dict_email['subject'].format(**dict_field)
                 str_raw = base64.urlsafe_b64encode(message.as_bytes()).decode()
                 services.gmail.users().drafts().create(userId='me', body={'message': {'raw': str_raw}}).execute()
-                print('Drafted notification email to', len(l_email_active), 'active doctor(s) (not sent).')
+                print('案内メールの下書きを作成しました（宛先 {} 名、Bcc、未送信）。'.format(len(l_email_active)))
     except Exception:
-        print('[WARNING] Could not draft the notification email:')
+        print('[注意] 案内メールの下書きを作成できませんでした:')
         print(traceback.format_exc())
 
-    print('Done')
-    return d_cal, d_date_duty, s_cnt_duty, s_cnt_class_duty, d_cal_duty, d_form
+    print('完了しました。')
 
 
-def _create_google_form(services, dp, year_plan, month_plan, d_cal_duty, d_member, dict_title_duty):
+def _create_google_form(services, dp, rules, year_plan, month_plan, d_cal_duty, d_member):
     """Create, build and publish this month's Google Form (mode='form' of prepare_form). Returns
     its responder URL."""
-    id_config = dp.id_config
-    str_title = f"{year_plan}年{month_plan}月当直希望調査"
-    str_description = 'なるべく「不可」を少なくしていただくようにお願いします'
+    str_title = '{}年{}月{}'.format(year_plan, month_plan, rules.general['survey_name'])
     str_documenttitle = form_filename(year_plan, month_plan)
 
     # The form is *copied* from a template form on Drive (dutyshift/config/config.json's
@@ -183,19 +165,17 @@ def _create_google_form(services, dp, year_plan, month_plan, d_cal_duty, d_membe
     # built from scratch by the batchUpdate passes below, so the template must be an *empty*
     # form (settings only, no items): each item below is created at an explicit location.index,
     # which pre-existing template items would shift.
-    id_template_form = load_drive_config(services.drive, id_config).get('id_template_form')
+    id_template_form = load_drive_config(services.drive, dp.id_config).get('id_template_form')
     if not id_template_form:
-        raise KeyError(
-            "dutyshift/config/config.json has no 'id_template_form' -- create an empty Google "
-            "Form with 設定 > 回答 > 回答のコピーを回答者に送信 set to 常に送信, and put its file id there.")
+        raise RuntimeError(
+            'Drive の config/config.json に id_template_form がありません。空の Google Form を作り、'
+            '「設定 > 回答 > 回答のコピーを回答者に送信」を「常に送信」にして、そのファイル ID を書いてください。')
 
     # Checked on the template rather than on the copy so an unusable template fails before
     # leaving a half-built form behind in this month's Drive folder.
     n_item_template = len(services.forms.forms().get(formId=id_template_form).execute(num_retries=n_retry_api).get('items', []))
     if n_item_template > 0:
-        raise ValueError(
-            f"Template form {id_template_form} has {n_item_template} item(s) -- it must be an "
-            "empty, settings-only form, since every question is created from scratch below.")
+        raise ValueError('ひな形の Google Form（id_template_form）に質問が {} 件あります。質問のない空のフォームにしてください。'.format(n_item_template))
 
     # Unlike forms.create, a Drive copy can place the file straight into this month's live Drive
     # folder (dp.id_month, "dutyshift/result/<year>/<month>/"), and sets documentTitle (a Form's
@@ -210,7 +190,7 @@ def _create_google_form(services, dp, year_plan, month_plan, d_cal_duty, d_membe
     l_request1 = [
         {"updateSettings": {"settings": {"emailCollectionType": "RESPONDER_INPUT"},
                             "updateMask": "emailCollectionType"}},
-        {"updateFormInfo": {"info": {"title": str_title, "description": str_description},
+        {"updateFormInfo": {"info": {"title": str_title, "description": rules.general['form_note']},
                             "updateMask": "title,description"}},
     ]
     dict_reqidx = {}  # semantic key -> index into l_request1, to read the matching reply back
@@ -239,27 +219,29 @@ def _create_google_form(services, dp, year_plan, month_plan, d_cal_duty, d_membe
     # option's goToSectionId target) is known.
     add_item('name', choice_item('お名前（敬称略）', 'DROP_DOWN', ['(準備中)']))
 
-    for str_section, l_title_section in l_form_section:
+    set_asked = set(d_cal_duty['duty'])
+    for str_section, l_title_section in rules.sections:
         add_item(('section', str_section), {"title": str_section, "pageBreakItem": {}})
 
-        if any(title in l_title_ask_designation for title in l_title_section):
-            add_item(('designation', str_section),
-                     choice_item('指定医の有無', 'DROP_DOWN', ['指定医', '非指定医']))
+        for question in rules.section_questions(l_title_section):
+            add_item(('question', str_section, question['key']),
+                     choice_item(question['label'], 'RADIO', [question['yes'], question['no']]))
 
-        if any(title in l_title_ask_assign_twice for title in l_title_section):
-            add_item(('assign_twice', str_section),
-                     choice_item('月2回ご担当の可否', 'RADIO', ['可', '不可']))
+        l_duty_section = rules.sort_duties({duty for title in l_title_section for duty in rules.title[title]['duties']
+                                            if not rules.duty[duty]['form_same_as']})
+        l_weekly = weekly_rows(rules, l_duty_section)
+        if l_weekly:
+            add_item(('weekly', str_section), grid_item('週間パターン', [weekly_label(rules, wday, duty) for wday, duty in l_weekly]))
 
-        l_duty_section = sorted(set().union(*[set(dict_title_duty[title]) for title in l_title_section]))
-        l_row_weekly = build_weekly_pattern_rows(l_duty_section, dict_duty_info, dict_jpnday)
-        if l_row_weekly:
-            add_item(('weekly', str_section), grid_item('週間パターン', l_row_weekly))
+        # What the weekly pattern can't tell: weekday holidays, and duties on days picked by hand
+        d_section = d_cal_duty.loc[d_cal_duty['duty'].isin(set_asked & set(l_duty_section))]
+        is_special = [bool(holiday) or (wday, duty) not in l_weekly
+                      for holiday, wday, duty in zip(d_section['holiday_wday'], d_section['wday'], d_section['duty'])]
+        l_row_special = [title for title, special in zip(d_section['title_date_duty'], is_special) if special]
+        if l_row_special:
+            add_item(('holiday', str_section), grid_item('祝日' if d_section.loc[is_special, 'holiday_wday'].all() else '祝日など', l_row_special))
 
-        l_row_holiday = d_cal_duty.loc[d_cal_duty['duty'].isin(l_duty_section) & d_cal_duty['holiday_wday'], 'title_date_duty'].tolist()
-        if l_row_holiday:
-            add_item(('holiday', str_section), grid_item('祝日', l_row_holiday))
-
-        l_row_others = d_cal_duty.loc[d_cal_duty['duty'].isin(l_duty_section) & ~d_cal_duty['holiday_wday'], 'title_date_duty'].tolist()
+        l_row_others = [title for title, special in zip(d_section['title_date_duty'], is_special) if not special]
         if l_row_others:
             # Unlike the weekly-pattern/holiday grids, rows here are optional: a doctor is only
             # expected to fill one in when their availability for that specific date deviates
@@ -290,15 +272,15 @@ def _create_google_form(services, dp, year_plan, month_plan, d_cal_duty, d_membe
     id_item_name = itemid('name')
     id_item_survey = itemid('survey_pagebreak')
     dict_sectionid_title = {title: itemid(('section', str_section))
-                            for str_section, l_title_section in l_form_section for title in l_title_section}
+                            for str_section, l_title_section in rules.sections for title in l_title_section}
 
     # ---- Pass 2: wire up navigation now that every item id is known --------------------------
     request_name, l_title_unmapped = generate_request_update_name_choices(
         id_form, services.forms, d_member, dict_sectionid_title, id_item_name)
     if l_title_unmapped:
-        print('[WARNING] Active doctor(s) with a title_short not covered by l_form_section (excluded from the form\'s name dropdown):', l_title_unmapped)
+        print('[注意] 設定にない職名のため、フォームの名前の一覧に入らない先生がいます。職名: ' + '、'.join(l_title_unmapped))
     l_request2 = [request_name]
-    for str_section, l_title_section in l_form_section:
+    for str_section, _ in rules.sections:
         l_request2.append(generate_request_update_section_nav(
             id_form, services.forms, itemid(('confirm', str_section)), id_item_survey))
 
@@ -315,5 +297,5 @@ def _create_google_form(services, dp, year_plan, month_plan, d_cal_duty, d_membe
 
     # Print responding URL
     str_responder_uri = services.forms.forms().get(formId=id_form).execute(num_retries=n_retry_api).get('responderUri')
-    print('Form URL:', str_responder_uri)
+    print('フォームの URL: ' + str_responder_uri)
     return str_responder_uri

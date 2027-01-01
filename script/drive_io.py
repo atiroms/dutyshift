@@ -4,17 +4,18 @@
 #
 # Replaces local-filesystem data storage (previously a Dropbox-synced folder resolved via a
 # hardcoded, machine-specific `lp_root` path list) with direct Google Drive API access. No
-# local file mirror is used for shared/production data: a Drive folder named "dutyshift" is
-# resolved by name from `root`, which is identical from every machine/account with access --
-# there is nothing machine-specific left to configure beyond where local OAuth credential files
-# live (see load_config()/config.local.json).
+# local file mirror is used for shared/production data: a Drive folder named "dutyshift" (or
+# config.local.json's "root_folder") is resolved by name from My Drive, which is identical from
+# every machine/account with access -- there is nothing machine-specific left to configure beyond
+# where local OAuth credential files live (see load_config()/config.local.json).
 #
-# Layout convention (mirrors the old local layout, normalized against the one place -- the
-# Google Form -- that used a different convention before this module existed):
-#   dutyshift/                    Drive root folder
+# Layout. Paths handed to the functions here are relative to the first folder:
+#   dutyshift/                    the app's folder
 #     config/                     member (doctor roster, native Google Sheet -- one tab per
-#                                  month, see script/helper.py::member_sheet_name)
-#     <yyyymm>/                   live per-month data (CSVs)
+#                                  month, see script/helper.py::member_sheet_name), config.json,
+#                                  rules.json (script/rules.py), ...
+#     template/                   wording of the notification emails
+#     result/<year>/<month>/      live per-month data (CSVs, JSONs, the survey)
 #       result/<prefix>_<timestamp>/   timestamped snapshot of each pipeline run
 #
 # Every function here is pure I/O plumbing -- no pipeline/scheduling logic lives in this
@@ -87,23 +88,29 @@ n_retry_api = 5
 ###############################################################################
 # Local per-machine config (config.local.json)
 ###############################################################################
+# The Drive folder everything lives in. config.local.json's "root_folder" can name another one, for
+# somebody who makes the rosters of several departments with one Google account.
+ROOT_FOLDER = 'dutyshift'
+
+
 def load_config():
     """Read config.local.json from the repo root. This is the only remaining
     machine-specific configuration -- where this machine's local OAuth credential/token files
-    live. Everything else (the shared Drive data) is resolved by name, not by path, and is
-    therefore identical across machines."""
+    live (and, optionally, root_folder). Everything else (the shared Drive data) is resolved by
+    name, not by path, and is therefore identical across machines."""
+    global ROOT_FOLDER
     p_repo_root = Path(__file__).resolve().parents[1]
     p_config = p_repo_root / 'config.local.json'
     if not p_config.exists():
         raise FileNotFoundError(
-            'config.local.json not found at ' + str(p_config) + '. Copy config.local.example.json '
-            'to config.local.json and fill in your local credentials_path/token_path.'
-        )
-    with open(p_config, 'r') as f:
+            str(p_config) + ' がありません。config.local.example.json を config.local.json という名前でコピーし、'
+            'credentials_path と token_path を書いてください。')
+    with open(p_config, 'r', encoding='utf-8') as f:
         config = json.load(f)
     for key in ['credentials_path', 'token_path']:
         if key not in config:
-            raise KeyError("config.local.json is missing required key '" + key + "'.")
+            raise KeyError('config.local.json に ' + key + ' がありません。')
+    ROOT_FOLDER = config.get('root_folder') or ROOT_FOLDER
     return config
 
 
@@ -259,9 +266,13 @@ def create_gdrive_folder(service_drive, id_folder_parent, name_folder_child):
     return {'new': new, 'id_folder_child': id_folder_child}
 
 
+def _folder_names(path):
+    """The folders to go through from My Drive's root for a path relative to the app's folder."""
+    return [ROOT_FOLDER] + [folder for folder in path.split('/') if folder != '']
+
+
 def check_gdrive_path(service_drive, path, quiet=False):
-    l_folder = path.split('/')
-    l_folder = [folder for folder in l_folder if folder != '']
+    l_folder = _folder_names(path)
     root = service_drive.files().get(
         fileId='root',
         fields='id'
@@ -277,7 +288,7 @@ def check_gdrive_path(service_drive, path, quiet=False):
             l_id_folder.append(id_folder_parent)
         else:
             if not quiet:
-                print('Missing path', path)
+                print('Drive に ' + '/'.join(l_folder) + ' がありません。')
             exist = False
             break
 
@@ -285,8 +296,7 @@ def check_gdrive_path(service_drive, path, quiet=False):
 
 
 def create_gdrive_path(service_drive, path):
-    l_folder = path.split('/')
-    l_folder = [folder for folder in l_folder if folder != '']
+    l_folder = _folder_names(path)
     root = service_drive.files().get(
         fileId='root',
         fields='id'
@@ -320,7 +330,7 @@ def check_form_exists(service_drive, path_form):
         if len(resp.get('files', [])) > 0:
             return resp.get('files', [])[0]['id']
         else:
-            print('Form does not exist', name_form)
+            print('Drive に ' + name_form + '（Google Form）がありません。')
             return False
     else:
         return False
@@ -349,7 +359,7 @@ class DriveFolderCache:
         if path not in self._dict_id:
             result = check_gdrive_path(service_drive, path)
             if not result['exist']:
-                raise FileNotFoundError('Drive path not found: ' + path)
+                raise FileNotFoundError('Drive に ' + '/'.join(_folder_names(path)) + ' がありません。')
             self._dict_id[path] = result['l_id_folder'][-1]
         return self._dict_id[path]
 
@@ -427,7 +437,7 @@ def get_file_web_link(service_drive, id_folder, filename):
 def read_csv(service_drive, id_folder, filename, **kwargs):
     id_file = _find_file_id(service_drive, id_folder, filename)
     if id_file is None:
-        raise FileNotFoundError(filename + ' not found in Drive folder ' + id_folder)
+        raise FileNotFoundError('Drive に ' + filename + ' がありません。')
     buf = _download_bytes(service_drive, id_file)
     return pd.read_csv(buf, **kwargs)
 
@@ -472,7 +482,7 @@ def read_gsheet(service_sheets, service_drive, id_folder, filename, sheet_name, 
     rows are padded to a common width first."""
     id_file = _find_file_id(service_drive, id_folder, filename)
     if id_file is None:
-        raise FileNotFoundError(filename + ' not found in Drive folder ' + id_folder)
+        raise FileNotFoundError('Drive に ' + filename + ' がありません。')
     resp = service_sheets.spreadsheets().values().get(
         spreadsheetId=id_file, range=sheet_name, valueRenderOption='UNFORMATTED_VALUE'
     ).execute(num_retries=n_retry_api)
@@ -489,7 +499,7 @@ def read_gsheet(service_sheets, service_drive, id_folder, filename, sheet_name, 
 def list_gsheet_tabs(service_sheets, service_drive, id_folder, filename):
     id_file = _find_file_id(service_drive, id_folder, filename)
     if id_file is None:
-        raise FileNotFoundError(filename + ' not found in Drive folder ' + id_folder)
+        raise FileNotFoundError('Drive に ' + filename + ' がありません。')
     resp = service_sheets.spreadsheets().get(
         spreadsheetId=id_file, fields='sheets.properties(title)'
     ).execute(num_retries=n_retry_api)
@@ -531,7 +541,7 @@ def copy_gsheet_tab(service_sheets, service_drive, id_folder, filename, sheet_sr
     'missing_source' (sheet_src not found)."""
     id_file = _find_file_id(service_drive, id_folder, filename)
     if id_file is None:
-        raise FileNotFoundError(filename + ' not found in Drive folder ' + id_folder)
+        raise FileNotFoundError('Drive に ' + filename + ' がありません。')
     dict_title_to_id = _sheet_title_to_id(service_sheets, id_file)
     if sheet_dst in dict_title_to_id:
         return 'exists'
@@ -543,6 +553,40 @@ def copy_gsheet_tab(service_sheets, service_drive, id_folder, filename, sheet_sr
     }}]}
     service_sheets.spreadsheets().batchUpdate(spreadsheetId=id_file, body=body).execute(num_retries=n_retry_api)
     return 'copied'
+
+
+def column_letter(n):
+    """A column's letters in A1 notation: 0 -> 'A', 26 -> 'AA'."""
+    text = ''
+    while n >= 0:
+        text, n = chr(ord('A') + n % 26) + text, n // 26 - 1
+    return text
+
+
+N_COLUMN_NEW_TAB = 26   # a new tab's columns; the Sheets API refuses to write beyond a tab's last one
+
+
+def _ensure_gsheet_width(service_sheets, id_file, sheet_name, n_column):
+    """Add blank columns to a tab that has fewer than n_column."""
+    resp = service_sheets.spreadsheets().get(
+        spreadsheetId=id_file, fields='sheets.properties(sheetId,title,gridProperties)').execute(num_retries=n_retry_api)
+    prop = next(s['properties'] for s in resp['sheets'] if s['properties']['title'] == sheet_name)
+    n_short = n_column - prop['gridProperties']['columnCount']
+    if n_short > 0:
+        service_sheets.spreadsheets().batchUpdate(spreadsheetId=id_file, body={'requests': [{'appendDimension': {
+            'sheetId': prop['sheetId'], 'dimension': 'COLUMNS', 'length': n_short}}]}).execute(num_retries=n_retry_api)
+
+
+def append_gsheet_columns(service_sheets, service_drive, id_folder, filename, sheet_name, l_column):
+    """Write l_column (each a list of cell values from the top) right of a tab's last column in use.
+    Nothing already there is touched."""
+    id_file = _find_file_id(service_drive, id_folder, filename)
+    n_used = read_gsheet(service_sheets, service_drive, id_folder, filename, sheet_name, header=None).shape[1]
+    _ensure_gsheet_width(service_sheets, id_file, sheet_name, n_used + len(l_column))
+    values = [[column[i] if i < len(column) else '' for column in l_column] for i in range(max(len(c) for c in l_column))]
+    service_sheets.spreadsheets().values().update(
+        spreadsheetId=id_file, range="'{}'!{}1".format(sheet_name, column_letter(n_used)), valueInputOption='RAW',
+        body={'values': values}).execute(num_retries=n_retry_api)
 
 
 def ensure_gsheet_tab(service_sheets, service_drive, id_folder, filename, sheet_name, values,
@@ -596,6 +640,9 @@ def ensure_gsheet_tab(service_sheets, service_drive, id_folder, filename, sheet_
             resp_add = service_sheets.spreadsheets().batchUpdate(spreadsheetId=id_file, body=body_add).execute(num_retries=n_retry_api)
             id_sheet = resp_add['replies'][0]['addSheet']['properties']['sheetId']
 
+    n_column = max((len(row) for row in values), default=0)
+    if n_column > N_COLUMN_NEW_TAB:
+        _ensure_gsheet_width(service_sheets, id_file, sheet_name, n_column)
     service_sheets.spreadsheets().values().update(
         spreadsheetId=id_file, range=sheet_name, valueInputOption='RAW', body={'values': values}
     ).execute(num_retries=n_retry_api)
@@ -654,8 +701,8 @@ def read_json_by_id(service_drive, id_file):
 
 
 def month_folder_path(year, month):
-    """Canonical Drive path (relative to root) for a month's live data folder:
-    dutyshift/result/<year>/<month, zero-padded>/ -- this matches where script/form.py has
+    """Canonical path (relative to the app's folder) of a month's live data folder:
+    result/<year>/<month, zero-padded>/ -- this matches where script/form.py has
     always created that month's Google Form, and is the layout data gets manually placed in on
     Drive, so every other function resolves month folders through this one place rather than
     hand-building the path."""
@@ -663,7 +710,7 @@ def month_folder_path(year, month):
         month_str = month
     else:
         month_str = str(month).zfill(2)
-    return 'dutyshift/result/' + str(year) + '/' + month_str
+    return 'result/' + str(year) + '/' + month_str
 
 
 def list_month_folders(service_drive, id_root):
@@ -718,11 +765,14 @@ class DrivePaths:
 
     @property
     def id_config(self):
-        """Drive folder id for dutyshift/config (config/member, config/config.json), resolved
-        (and cached, via self.cache) on first access -- replaces the
-        `dp.cache.get_or_create(services.drive, 'dutyshift/config')` line every caller needing
-        read_member/load_drive_config used to repeat verbatim."""
-        return self.cache.get_or_create(self.service_drive, 'dutyshift/config')
+        """Drive folder id for dutyshift/config (config/member, config/config.json, rules.json),
+        resolved (and cached, via self.cache) on first access."""
+        return self.cache.get_or_create(self.service_drive, 'config')
+
+    @property
+    def id_template(self):
+        """Likewise dutyshift/template, the notification emails' wording."""
+        return self.cache.get_or_create(self.service_drive, 'template')
 
     @property
     def l_id_write(self):
@@ -742,7 +792,7 @@ def prep_drive_paths(config, services, year_plan, month_plan, prefix_dir, make_d
     separately."""
     service_drive = services.drive
     cache = DriveFolderCache()
-    id_root = cache.get_or_create(service_drive, 'dutyshift')
+    id_root = cache.get_or_create(service_drive, '')
 
     path_month = month_folder_path(year_plan, month_plan)
     id_month = cache.get_or_create(service_drive, path_month)

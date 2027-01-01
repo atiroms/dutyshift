@@ -1,13 +1,16 @@
-"""Who leads ECT on each day, to keep the leader's own team out of that day's ECT当番.
+"""Who leads a duty on each day, to keep the leader's own team out of it: the 指導医 of ECT当番 in the
+default rules. Which duty that is, and which columns of the roster hold a doctor's team and the
+weekday they lead, is in the rules (script/rules.py, `leader`; without it nothing here is used).
 
-Wednesdays and Thursdays come from a Google Sheet other people keep (config.json's
-`id_ect_leader`), read fresh every time; every other weekday from the roster's `ect_leader`
-column. The sheet has one tab per fiscal year and weekday (FY2026水曜日, FY2026木曜日), written by
-hand in one of two ways, both understood on either tab:
+The leader of a weekday is the doctor with that weekday (0 = Monday) in the roster's leader column.
+For the weekdays in leader.sheet_days it comes from a Google Sheet other people keep instead
+(config.json's `id_ect_leader`), read fresh every time. That sheet has one tab per fiscal year and
+weekday (FY2026水曜日, FY2026木曜日), written by hand in one of two ways, both understood on either
+tab:
 
-- a row per date: 2026年4月16日 | 医師07 | →医師58（4/14変更記載）. Whoever follows the last arrow,
+- a row per date: 2026年4月16日 | 佐藤 | →鈴木（4/14変更記載）. Whoever follows the last arrow,
   in the comment or else in the name cell, is the leader.
-- a standing rule in the header (基本：1、３週医師11、2、4、５週医師40 -- which such weekday of the
+- a standing rule in the header (基本：1、３週高橋、2、4、５週田中 -- which such weekday of the
   month) with rows only for the exceptions.
 
 A day whose leader can't be told never stops anything: it comes back with a `problem` to show,
@@ -16,15 +19,15 @@ and no team is excluded that day.
 import datetime, re, unicodedata
 
 from script.drive_io import n_retry_api
+from script.helper import active_members
 from script.parameter import dict_jpnday
 
 KEY_CONFIG = 'id_ect_leader'
-L_WDAY_SHEET = [2, 3]  # Wednesday, Thursday
 
 _RE_DATE = re.compile(r'\s*(\d{4})\D+(\d{1,2})\D+(\d{1,2})\D*$')
 _RE_RULE = re.compile(r'([1-5](?:[、,・][1-5])*)週([^、,・0-9]+)')
 _RE_ARROW = re.compile('[→⇒➡]')
-# What may follow a name without being part of a longer one: "医師077.15修正", "医師07変更", "医師58(..."
+# What may follow a name without being part of a longer one: "佐藤7.15修正", "佐藤変更", "鈴木(..."
 _RE_AFTER_NAME = re.compile(r'(?:先生)?(?:$|変更|修正|[^一-龥々ぁ-んァ-ヶー])')
 
 
@@ -38,16 +41,20 @@ def _norm(value):
 
 
 def _wday_leader(value):
-    """The roster's ect_leader cell (2, '2', 2.0 or '-') as a weekday, or None."""
+    """The roster's leader cell (2, '2', 2.0, '水' or '-') as a weekday, or None."""
+    text = _norm(value)
+    for wday, name in dict_jpnday.items():
+        if text in (name, name + '曜', name + '曜日'):
+            return wday
     try:
-        return int(float(value))
-    except (TypeError, ValueError):
+        return int(float(text))
+    except ValueError:
         return None
 
 
-def _find_member(text, wday, d_active):
+def _find_member(text, wday, d_active, column):
     """The one active doctor whose (sur)name text starts with. Same-named doctors are told apart
-    by the roster's ect_leader column. None if nobody or still ambiguous."""
+    by the roster's leader column. None if nobody or still ambiguous."""
     l_hit = []
     for idx, row in d_active.iterrows():
         full = str(row['name_jpn_full']).replace('　', ' ')
@@ -57,7 +64,7 @@ def _find_member(text, wday, d_active):
             l_hit.append((max(l_len), idx))
     l_idx = [idx for n, idx in l_hit if n == max(l_hit)[0]]
     if len(l_idx) > 1:
-        l_idx = [idx for idx in l_idx if _wday_leader(d_active.loc[idx, 'ect_leader']) == wday]
+        l_idx = [idx for idx in l_idx if _wday_leader(d_active.loc[idx, column]) == wday]
     return d_active.loc[l_idx[0]] if len(l_idx) == 1 else None
 
 
@@ -84,8 +91,8 @@ def leader_text(l_row, date):
     return (text, None) if text else (None, '担当者が決まっていません（「' + source + '」）')
 
 
-def _leader(member):
-    team = str(member['team']).strip()
+def _leader(member, column_team):
+    team = str(member[column_team]).strip()
     return {'name': member['name_jpn'], 'team': None if team in ('', '-', 'None', 'nan') else team, 'problem': None}
 
 
@@ -106,12 +113,22 @@ def _read_tabs(service_sheets, id_sheet, l_tab):
     return {t: r.get('values', []) for t, r in zip(l_tab, resp['valueRanges'])}
 
 
-def read_ect_leaders(service_sheets, dict_config, year, month, l_date, d_member):
+def read_leaders(service_sheets, dict_config, rules, year, month, l_date, d_member):
     """{day of month: {'name', 'team' (None: nobody to exclude), 'problem' (None, or why the
-    leader is unknown)}} for l_date's days. d_member: the month's roster."""
-    d_active = d_member.loc[d_member['active'] == True]
+    leader is unknown)}} for l_date's days; {} if the rules name no led duty. d_member: the
+    month's roster."""
+    if rules.leader is None:
+        return {}
+    column, column_team = rules.leader['column'], rules.leader['team']
+    d_active = active_members(d_member)
+    for key in (column, column_team):
+        if key not in d_active.columns:
+            d_active[key] = '-'
     dict_date = {int(d): datetime.date(year, month, int(d)) for d in l_date}
-    l_tab = sorted({tab_name(d) for d in dict_date.values() if d.weekday() in L_WDAY_SHEET})
+
+    def from_sheet(date):
+        return dict_jpnday[date.weekday()] in rules.leader['sheet_days']
+    l_tab = sorted({tab_name(d) for d in dict_date.values() if from_sheet(d)})
     dict_tab, problem_read = {}, None
     if l_tab:
         id_sheet = dict_config.get(KEY_CONFIG)
@@ -126,25 +143,27 @@ def read_ect_leaders(service_sheets, dict_config, year, month, l_date, d_member)
     dict_leader = {}
     for day, date in sorted(dict_date.items()):
         wday = date.weekday()
-        if wday not in L_WDAY_SHEET:
-            d_lead = d_active.loc[d_active['ect_leader'].map(_wday_leader) == wday]
-            dict_leader[day] = _leader(d_lead.iloc[0]) if len(d_lead) else _no_leader('名簿に ect_leader の登録がありません')
+        if not from_sheet(date):
+            d_lead = d_active.loc[d_active[column].map(_wday_leader) == wday]
+            dict_leader[day] = _leader(d_lead.iloc[0], column_team) if len(d_lead) else _no_leader('名簿の ' + column + ' 列に登録がありません')
             continue
         tab = tab_name(date)
         if problem_read or tab not in dict_tab:
             dict_leader[day] = _no_leader(problem_read or 'リーダー表に ' + tab + ' タブがありません')
             continue
         text, problem = leader_text(dict_tab[tab], date)
-        member = None if problem else _find_member(text, wday, d_active)
+        member = None if problem else _find_member(text, wday, d_active, column)
         if member is None:
             dict_leader[day] = _no_leader(problem or '名簿と照合できません（「' + text + '」）')
         else:
-            dict_leader[day] = _leader(member)
+            dict_leader[day] = _leader(member, column_team)
     return dict_leader
 
 
-def print_ect_leaders(dict_leader, year, month):
-    print('  ECTのリーダー（同じチームの先生はその日のECT当番から外します）:')
+def print_leaders(dict_leader, rules, year, month):
+    if not dict_leader:
+        return
+    print('  {}のリーダー（同じチームの先生はその日の担当から外します）:'.format(rules.label[rules.leader['duty']]))
     for day, leader in dict_leader.items():
         label = '{}/{}({})'.format(month, day, dict_jpnday[datetime.date(year, month, day).weekday()])
         if leader['problem']:

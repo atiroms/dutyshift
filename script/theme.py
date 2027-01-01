@@ -1,5 +1,5 @@
 ###############################################################################
-# Look of the desktop app (script/gui.py): the doctors' survey page (gas/style.html), in Qt terms
+# Look of the desktop app (script/gui*.py): the doctors' survey page (gas/style.html), in Qt terms
 # -- a white sheet held by two rings, on a ground whose colour and picture change with the month.
 #
 # The month's colours and picture are read from the page's own files, gas/style.html's
@@ -9,7 +9,7 @@
 # The app always uses this light look, whatever macOS's appearance is set to: the colours carry
 # meaning (the answer behind each slot of the 割当 grid) and are chosen for a white sheet.
 #
-# Widgets pick their style through a dynamic property, kind: _button('...', 'primary') in gui.py.
+# Widgets pick their style through a dynamic property, kind: make_button('...', 'primary') in gui_base.py.
 ###############################################################################
 
 import functools, os, re, string
@@ -110,6 +110,14 @@ QPushButton[kind="day"]:checked { background: $main; color: white; font-weight: 
 QPushButton[kind="day"]:disabled { background: $tint; color: $sun; }
 QPushButton[kind="day"][wday="sat"]:disabled { color: $sat; }
 
+/* a field that opens a pop-up to choose from */
+QPushButton[kind="pick"] { background: white; color: $text; border-color: $line; text-align: left; font-weight: 400; padding: 6px 30px 6px 10px; }
+QPushButton[kind="menu"] { background: transparent; color: $muted; padding-right: 32px; }
+QPushButton[kind="pick"], QPushButton[kind="menu"] { background-image: url("$assets/chevron-field.svg"); background-repeat: no-repeat;
+  background-position: center right; background-origin: padding; }
+QPushButton[kind="pick"]:hover { border-color: $main; }
+QPushButton[kind="menu"]:hover { background-color: $field; border-color: transparent; }
+
 /* two choices in one capsule */
 QFrame[kind="seg"] { background: $field; border-radius: 12px; }
 QFrame[kind="seg"] QRadioButton { color: $muted; border-radius: 9px; padding: 7px 16px; spacing: 0; }
@@ -132,7 +140,7 @@ QLabel[kind="muted"] { color: $muted; }
 QLabel[kind="warn"] { color: $warn; }
 QLabel[kind="ok"] { color: $main; }
 QFrame[kind="card"] { background: $field; border-radius: 16px; }
-QFrame[kind="card"] QPushButton { background: white; }
+QFrame[kind="card"] QPushButton { background-color: white; }
 QFrame[kind="card"] QPushButton[kind="primary"] { background: $main; }
 QFrame[kind="card"] QPushButton:disabled { background: #e4e7ec; }
 QFrame[kind="card"] QToolButton[kind="help"] { background: white; }
@@ -148,7 +156,7 @@ QProgressBar::chunk { background: $main; border-radius: 3px; }
 QLineEdit, QComboBox, QDateEdit, QSpinBox, QDoubleSpinBox { background: $field; color: $text; border: 1px solid $line;
   border-radius: 9px; padding: 6px 10px; selection-background-color: $main; selection-color: white; }
 QLineEdit:focus, QComboBox:focus, QDateEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus { border-color: $main; background: white; }
-QFrame[kind="card"] QDateEdit { background: white; }
+QFrame[kind="card"] QDateEdit, QFrame[kind="card"] QLineEdit { background: white; }
 QComboBox::drop-down, QDateEdit::drop-down { border: 0; width: 26px; }
 QComboBox::down-arrow, QDateEdit::down-arrow { image: url("$assets/chevron-down.svg"); width: 12px; height: 12px; }
 QComboBox QAbstractItemView { background: white; color: $text; border: 1px solid $line; selection-background-color: $tint; selection-color: $main; outline: 0; }
@@ -156,20 +164,29 @@ QSpinBox::up-button, QDoubleSpinBox::up-button { subcontrol-position: top right;
 QSpinBox::down-button, QDoubleSpinBox::down-button { subcontrol-position: bottom right; border: 0; width: 20px; height: 13px; }
 QSpinBox::up-arrow, QDoubleSpinBox::up-arrow { image: url("$assets/chevron-up.svg"); width: 10px; height: 10px; }
 QSpinBox::down-arrow, QDoubleSpinBox::down-arrow { image: url("$assets/chevron-down.svg"); width: 10px; height: 10px; }
-QTextEdit { background: $field; color: $text; border: 0; border-radius: 12px; padding: 8px 10px; font-family: Menlo; font-size: 12px; }
+QTextEdit { background: $field; color: $text; border: 0; border-radius: 12px; padding: 8px 10px; font-family: Menlo, Consolas, monospace; font-size: 12px; }
+
+QCheckBox { spacing: 8px; }
+QCheckBox::indicator, QTableView::indicator { width: 18px; height: 18px; border-radius: 5px; border: 1px solid #b9c1cc; background: white; }
+QCheckBox::indicator:checked, QTableView::indicator:checked { background: $main; border-color: $main; image: url("$assets/check.svg"); }
 
 /* tables and lists */
 QTableView { background: white; border: 0; gridline-color: transparent; outline: 0; }
 QTableView::item { border-bottom: 1px solid $line; padding: 5px 8px; }
 QTableView[kind="roster"]::item { border: 0; padding: 0; }
+QTableView[kind="edit"]::item { padding: 0 6px; }
+QTableView[kind="edit"]::item:selected { background: $tint; color: $text; }
+QTableView QLineEdit { background: white; border-color: $main; border-radius: 0; padding: 0 5px; }
 QHeaderView, QTableCornerButton::section { background: white; border: 0; }
 QHeaderView::section { background: white; border: 0; padding: 5px 10px; font-size: 12px; font-weight: 600; }
 QHeaderView::section:horizontal { color: $muted; border-bottom: 1px solid $line; }
 QTableView[kind="roster"] QHeaderView::section:horizontal { border: 0; padding: 5px 0; }
-QTableView::indicator { width: 18px; height: 18px; border-radius: 5px; border: 1px solid #b9c1cc; background: white; }
-QTableView::indicator:checked { background: $main; border-color: $main; image: url("$assets/check.svg"); }
 QListWidget { background: $field; border: 0; border-radius: 12px; padding: 6px; outline: 0; }
 QListWidget::item { color: $text; padding: 4px 6px; }
+QListWidget[kind="nav"] { background: transparent; padding: 0; }
+QListWidget[kind="nav"]::item { color: $muted; padding: 9px 12px; border-radius: 9px; }
+QListWidget[kind="nav"]::item:hover { background: $field; }
+QListWidget[kind="nav"]::item:selected { background: $tint; color: $main; }
 QSplitter::handle { background: transparent; }
 QMenu { background: white; color: $text; border: 1px solid $line; padding: 6px 0; }
 QMenu::item { padding: 5px 24px 5px 16px; }
@@ -202,9 +219,10 @@ def stylesheet(month):
 def apply_base_style(app):
     """Same widgets and light colours whatever the system appearance."""
     app.setStyle('Fusion')
-    # Naming the Japanese font keeps regular text regular: Qt's own fallback picks a bold cut.
+    # Naming the Japanese font (the Mac's, else Windows') keeps regular text regular: Qt's own
+    # fallback picks a bold cut.
     font = app.font()
-    font.setFamilies([font.family(), 'Hiragino Sans'])
+    font.setFamilies([font.family(), 'Hiragino Sans', 'Yu Gothic UI', 'Meiryo'])
     app.setFont(font)
     palette = QPalette()
     for role, color in [(QPalette.Window, '#ffffff'), (QPalette.Base, '#ffffff'), (QPalette.AlternateBase, FIELD),
@@ -349,11 +367,12 @@ class StageButton(QAbstractButton):
 
 
 class SlotDelegate(QStyledItemDelegate):
-    """Draws the 割当 grid's slots like the page's calendar: a chip in the colour of the doctor's
-    own answer for that slot, with its mark; an orange outline when pinned. The cell's ROLE data is
-    {'text', 'answer': 2/1/0/None, 'state': 'assigned' | 'empty' | 'skipped', 'pinned': bool}, or
-    None where the day has no such slot."""
+    """Draws the 割当 grid's slots like the page's calendar: for each doctor a chip in the colour of
+    their own answer for that slot, with its mark; an orange outline when pinned. The cell's ROLE data
+    is a list of {'text', 'answer': 2/1/0/None, 'state': 'assigned' | 'empty' | 'skipped', 'pinned':
+    bool}, or None where the day has no such slot."""
     ROLE = Qt.UserRole + 1
+    HEIGHT = 30   # px per chip
     MARK = {2: '◎', 1: '○', 0: '×'}
 
     def __init__(self, parent=None):
@@ -361,37 +380,37 @@ class SlotDelegate(QStyledItemDelegate):
         self.month = None
 
     def paint(self, painter, option, index):
-        slot = index.data(self.ROLE)
-        if slot is None:
-            return
-        _, main, tint = month_theme(self.month)
-        ground, text = {2: (main, '#ffffff'), 1: (tint, main), 0: (UNAVAILABLE, '#ffffff')}.get(slot['answer'], ('#eceef2', TEXT))
-        if slot['state'] == 'skipped':
-            ground, text = '#fdeaea', ERROR
-        rect = QRectF(option.rect).adjusted(2, 2, -2, -2)
         painter.save()
         painter.setRenderHint(QPainter.Antialiasing)
-        if slot['state'] == 'empty':
+        for i, chip in enumerate(index.data(self.ROLE) or []):
+            rect = QRectF(option.rect.left(), option.rect.top() + i * self.HEIGHT, option.rect.width(), self.HEIGHT)
+            self._paint_chip(painter, rect.adjusted(2, 2, -2, -2), chip)
+        painter.restore()
+
+    def _paint_chip(self, painter, rect, chip):
+        _, main, tint = month_theme(self.month)
+        ground, text = {2: (main, '#ffffff'), 1: (tint, main), 0: (UNAVAILABLE, '#ffffff')}.get(chip['answer'], ('#eceef2', TEXT))
+        if chip['state'] == 'skipped':
+            ground, text = '#fdeaea', ERROR
+        if chip['state'] == 'empty':
             painter.setPen(QPen(QColor('#c3cad4'), 1, Qt.DashLine))
             painter.setBrush(Qt.NoBrush)
             painter.drawRoundedRect(rect.adjusted(.5, .5, -.5, -.5), 7, 7)
-            painter.restore()
             return
         painter.setBrush(QColor(ground))
-        if slot['pinned']:
+        if chip['pinned']:
             painter.setPen(QPen(QColor(ORANGE), 2))
             painter.drawRoundedRect(rect.adjusted(1, 1, -1, -1), 7, 7)
         else:
             painter.setPen(Qt.NoPen)
             painter.drawRoundedRect(rect, 7, 7)
         painter.setPen(QColor(text))
-        mark = self.MARK.get(slot['answer'], '')
-        font = _font(12, QFont.DemiBold if slot['pinned'] or slot['answer'] in (0, 2) else QFont.Normal)
+        mark = self.MARK.get(chip['answer'], '')
+        font = _font(12, QFont.DemiBold if chip['pinned'] or chip['answer'] in (0, 2) else QFont.Normal)
         painter.setFont(font)
         inner = rect.adjusted(8, 0, -7, 0)
         width = inner.width() - (15 if mark else 0)
         painter.drawText(QRectF(inner.left(), inner.top(), width, inner.height()), Qt.AlignVCenter | Qt.AlignLeft,
-                         QFontMetricsF(font).elidedText(slot['text'], Qt.ElideRight, width))
+                         QFontMetricsF(font).elidedText(chip['text'], Qt.ElideRight, width))
         if mark:
             painter.drawText(inner, Qt.AlignVCenter | Qt.AlignRight, mark)
-        painter.restore()

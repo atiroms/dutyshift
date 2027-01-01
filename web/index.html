@@ -306,7 +306,7 @@
     <header class="hero">
       <div class="hero-main">
         <div>
-          <p class="hero-top"><span>当直希望調査</span><span class="who"><span id="h-name"></span> 先生</span></p>
+          <p class="hero-top"><span id="h-survey">当直希望調査</span><span class="who"><span id="h-name"></span> 先生</span></p>
           <h1><span class="year" id="h-year"></span><span id="h-month"></span></h1>
         </div>
         <svg class="art" aria-hidden="true"><use id="h-art"/></svg>
@@ -332,22 +332,7 @@
         </div>
       </section>
 
-      <section id="sec-basic" hidden>
-        <div class="field" id="f-designation" hidden>
-          <span class="field-label">指定医の有無</span>
-          <div class="seg" role="radiogroup" aria-label="指定医の有無" data-field="designation">
-            <button type="button" role="radio" data-value="true">指定医</button>
-            <button type="button" role="radio" data-value="false">非指定医</button>
-          </div>
-        </div>
-        <div class="field" id="f-assign-twice" hidden>
-          <span class="field-label">月2回のご担当</span>
-          <div class="seg" role="radiogroup" aria-label="月2回のご担当" data-field="assign_twice">
-            <button type="button" role="radio" data-value="true">可</button>
-            <button type="button" role="radio" data-value="false">不可</button>
-          </div>
-        </div>
-      </section>
+      <section id="sec-basic" hidden></section>
 
       <section id="sec-request">
         <h2><label for="request">ご意見・ご要望</label></h2>
@@ -703,17 +688,30 @@
 
   /* ================================================================ init */
 
+  /** The yes/no questions: [{key, label, yes, no}]. A gas/Code.gs deployed before they came with the
+   *  payload only says which of these two to ask. */
+  function questionsOf(payload) {
+    return payload.questions || [
+      { key: 'designation', label: '指定医の有無', yes: '指定医', no: '非指定医' },
+      { key: 'assign_twice', label: '月2回のご担当', yes: '可', no: '不可' },
+    ].filter(function (q) { return payload['ask_' + q.key]; });
+  }
+
   function init(payload) {
     P = payload;
+    P.questions = questionsOf(P);
     document.title = P.title;
     var prev = P.previous || {};
     state = {
       avail: {},                  // "<date>_<duty>" -> 0/1/2
-      designation: typeof prev.designation === 'boolean' ? prev.designation : null,
-      assign_twice: typeof prev.assign_twice === 'boolean' ? prev.assign_twice : null,
+      answers: {},                // question -> true/false, or null while not answered
       submittedAt: prev.submitted_at || null,
       dirty: false,
     };
+    P.questions.forEach(function (q) {
+      var value = (prev.answers || prev)[q.key];
+      state.answers[q.key] = typeof value === 'boolean' ? value : null;
+    });
     var unavailable = {};
     (P.initial_unavailable || []).forEach(function (key) { unavailable[key] = true; });
     initial = {};
@@ -781,6 +779,7 @@
   /* ================================================================ header */
 
   function renderHeader() {
+    if (P.survey_name) $('h-survey').textContent = P.survey_name;
     $('h-year').textContent = P.year;
     $('h-month').textContent = P.month + '月';
     $('h-name').textContent = P.name;
@@ -833,23 +832,28 @@
 
   // P.swap (gas/Code.gs::buildSwap_): this doctor's own slots, each with who could take it over.
   // Only one slot's form is open at a time.
-  var GROUP_LABEL = { candidate: '交代候補', sub: '交代候補（指定医・非指定医が異なる）', other: 'その他の先生' };
   var swapEditing = null;  // {slot, to, oc_to, comment} while a form is open; to: '' | 'none' | '<id>'
 
-  function swapWarning(slot, code) {
-    if (code === 'oc_needed') {
-      return '指定医が不在になるため、この日の' + slot.oc_label + '（指定医）が必要になります。';
-    }
-    if (code === 'oc_unneeded') {
-      return slot.main_label + 'の担当が指定医になるため、この日の' + slot.oc_label + 'は不要になります。';
-    }
-    return null;
+  /** The qualification that decides whether the day needs the on-call doctor. */
+  function qualOf(slot) { return slot.qual_label || '指定医'; }
+
+  /** What giving the slot to this doctor (null: to nobody) brings about: {code, text}, or null. */
+  function swapWarning(slot, to) {
+    var option = to === null ? { warn: slot.warn_clear, text: slot.text_clear }
+      : slot.options.filter(function (o) { return o.id === to; })[0];
+    if (!option || !option.warn) return null;
+    return { code: option.warn, text: option.text || warningText(slot, option.warn) };
   }
 
-  function warnCode(slot, to) {
-    if (to === null) return slot.warn_clear;
-    var option = slot.options.filter(function (o) { return o.id === to; })[0];
-    return option ? option.warn : null;
+  /** For a month whose roster, or a gas/Code.gs, is older than the texts coming with the options. */
+  function warningText(slot, code) {
+    if (code === 'oc_needed') {
+      return qualOf(slot) + 'が不在になるため、この日の' + slot.oc_label + '（' + qualOf(slot) + '）が必要になります。';
+    }
+    if (code === 'oc_unneeded') {
+      return slot.main_label + 'の担当が' + qualOf(slot) + 'になるため、この日の' + slot.oc_label + 'は不要になります。';
+    }
+    return '必要な資格の先生が足りなくなります。';
   }
 
   function button(cls, label, onclick) {
@@ -860,7 +864,8 @@
     return btn;
   }
 
-  function doctorSelect(options, firstLabel, value, withClear) {
+  function doctorSelect(slot, options, firstLabel, value, withClear) {
+    var label = { candidate: '交代候補', sub: slot.sub_label || '交代候補（指定医・非指定医が異なる）', other: 'その他の先生' };
     var select = el('select');
     select.appendChild(new Option(firstLabel, ''));
     if (withClear) select.appendChild(new Option('担当なしにする', 'none'));
@@ -868,7 +873,7 @@
       var members = options.filter(function (o) { return o.group === group; });
       if (members.length === 0) return;
       var node = el('optgroup');
-      node.label = GROUP_LABEL[group];
+      node.label = label[group];
       members.forEach(function (o) { node.appendChild(new Option(o.name, String(o.id))); });
       select.appendChild(node);
     });
@@ -900,8 +905,8 @@
         var r = slot.request;
         head.appendChild(el('span', 'swap-state', '申請中 → ' + r.to_name + (r.to === null ? '' : ' 先生')
           + (r.oc_to_name ? '（' + slot.oc_label + ': ' + r.oc_to_name + ' 先生）' : '')));
-        var warning = swapWarning(slot, warnCode(slot, r.to));
-        if (warning && !r.oc_to_name) row.appendChild(el('p', 'swap-warn', warning));
+        var warning = swapWarning(slot, r.to);
+        if (warning && !r.oc_to_name) row.appendChild(el('p', 'swap-warn', warning.text));
         var actions = el('div', 'swap-actions');
         actions.appendChild(button('ghost', '申請を取り消す', function () { cancelSwapRequest(slot); }));
         actions.appendChild(button('', '変更する', function () { editSwap(slot, r); }));
@@ -932,23 +937,24 @@
 
   function swapForm(slot) {
     var form = el('div', 'swap-form');
-    var to = doctorSelect(slot.options, '選択してください', swapEditing.to, slot.can_clear);
+    var to = doctorSelect(slot, slot.options, '選択してください', swapEditing.to, slot.can_clear);
     to.disabled = swapSending;
     to.onchange = function () { swapEditing.to = to.value; renderSwap(); };
     form.appendChild(field('交代後の担当者', to));
 
-    var code = swapEditing.to === '' ? null : warnCode(slot, chosenTo());
-    if (code) {
-      var askOc = code === 'oc_needed' && slot.oc_options;
-      var text = swapWarning(slot, code);
+    var warning = swapEditing.to === '' ? null : swapWarning(slot, chosenTo());
+    if (warning) {
+      var askOc = warning.code === 'oc_needed' && slot.oc_options;
+      var text = warning.text;
       if (askOc) text += '担当する先生が決まっていれば、下で選んでください。';
-      else if (code === 'oc_needed') text += '指定医の先生との交代をご検討いただくか、調整の状況をコメントにご記入ください。';
+      else if (warning.code === 'oc_needed') text += qualOf(slot) + 'の先生との交代をご検討いただくか、調整の状況をコメントにご記入ください。';
+      else if (warning.code === 'need') text += 'ほかの先生との交代をご検討いただくか、調整の状況をコメントにご記入ください。';
       form.appendChild(el('p', 'swap-warn', text));
       if (askOc) {
-        var oc = doctorSelect(slot.oc_options, '未定', swapEditing.oc_to, false);
+        var oc = doctorSelect(slot, slot.oc_options, '未定', swapEditing.oc_to, false);
         oc.disabled = swapSending;
         oc.onchange = function () { swapEditing.oc_to = oc.value; };
-        form.appendChild(field(slot.oc_label + 'の担当者（指定医）', oc));
+        form.appendChild(field(slot.oc_label + 'の担当者（' + qualOf(slot) + '）', oc));
       }
     }
 
@@ -973,8 +979,9 @@
     if (sending) return;
     if (swapEditing.to === '') { toast('交代後の担当者を選択してください', true); return; }
     var to = chosenTo();
-    var takesOc = warnCode(slot, to) === 'oc_needed' && slot.oc_options && swapEditing.oc_to !== '';
-    callSwap('申請しました。当直係が確認して反映します。', function (run, ym) {
+    var warning = swapWarning(slot, to);
+    var takesOc = warning && warning.code === 'oc_needed' && slot.oc_options && swapEditing.oc_to !== '';
+    callSwap('申請しました。確認のうえ反映します。', function (run, ym) {
       run.submitSwap(ym, P.token, {
         slot: slot.slot, to: to, oc_to: takesOc ? Number(swapEditing.oc_to) : null, comment: swapEditing.comment,
       });
@@ -1010,25 +1017,41 @@
     renderSwap();
   }
 
-  /* ================================================================ basic info */
+  /* ================================================================ yes/no questions */
+
+  function questionNode(key) { return document.querySelector('.field[data-question="' + key + '"]'); }
 
   function renderBasic() {
-    $('sec-basic').hidden = !(P.ask_designation || P.ask_assign_twice);
-    $('f-designation').hidden = !P.ask_designation;
-    $('f-assign-twice').hidden = !P.ask_assign_twice;
-    each(document.querySelectorAll('.seg'), function (seg) {
-      var field = seg.getAttribute('data-field');
-      seg.parentNode.classList.remove('invalid');
-      each(seg.querySelectorAll('button'), function (btn) {
-        var value = btn.getAttribute('data-value') === 'true';
-        btn.setAttribute('aria-checked', String(state[field] === value));
+    var box = $('sec-basic');
+    box.hidden = P.questions.length === 0;
+    box.innerHTML = '';
+    P.questions.forEach(function (q) {
+      var node = el('div', 'field');
+      node.setAttribute('data-question', q.key);
+      node.appendChild(el('span', 'field-label', q.label));
+      var seg = el('div', 'seg');
+      seg.setAttribute('role', 'radiogroup');
+      seg.setAttribute('aria-label', q.label);
+      var buttons = [true, false].map(function (value) {
+        var btn = el('button', null, value ? q.yes : q.no);
+        btn.type = 'button';
+        btn.setAttribute('role', 'radio');
         btn.onclick = function () {
           if (!P.editable) return;
-          state[field] = value;
+          state.answers[q.key] = value;
+          node.classList.remove('invalid');
+          show();
           markDirty();
-          renderBasic();
         };
+        seg.appendChild(btn);
+        return btn;
       });
+      function show() {
+        buttons.forEach(function (btn, i) { btn.setAttribute('aria-checked', String(state.answers[q.key] === (i === 0))); });
+      }
+      show();
+      node.appendChild(seg);
+      box.appendChild(node);
     });
   }
 
@@ -1121,7 +1144,8 @@
     if (!P.editable) return;
     var n = changedKeys().length;
     if (n === 0) return;
-    openModal('変更を元に戻しますか？', '変更した ' + n + ' 枠を、登録されている週間スケジュールの状態に戻します。', '元に戻す',
+    var start = (P.initial_unavailable || []).length > 0 ? '登録されている週間スケジュールの状態' : '最初の状態（すべて「可」）';
+    openModal('変更を元に戻しますか？', '変更した ' + n + ' 枠を、' + start + 'に戻します。', '元に戻す',
       function (choice) {
         if (choice !== 'ok') return;
         Object.keys(initial).forEach(function (k) { state.avail[k] = initial[k]; });
@@ -1206,22 +1230,20 @@
     return {
       availability: state.avail,
       overridden: changedKeys(),
-      designation: P.ask_designation ? state.designation : null,
-      assign_twice: P.ask_assign_twice ? state.assign_twice : null,
+      answers: state.answers,
+      // Where a gas/Code.gs deployed before "answers" looks for the two questions it knows
+      designation: state.answers.designation,
+      assign_twice: state.answers.assign_twice,
       request: $('request').value,
     };
   }
 
   function validate() {
-    if (P.ask_designation && state.designation === null) {
-      $('f-designation').classList.add('invalid');
-      $('f-designation').scrollIntoView({ behavior: 'smooth', block: 'center' });
-      return '指定医の有無を選択してください';
-    }
-    if (P.ask_assign_twice && state.assign_twice === null) {
-      $('f-assign-twice').classList.add('invalid');
-      $('f-assign-twice').scrollIntoView({ behavior: 'smooth', block: 'center' });
-      return '月2回のご担当の可否を選択してください';
+    var open = P.questions.filter(function (q) { return state.answers[q.key] === null; });
+    if (open.length > 0) {
+      open.forEach(function (q) { questionNode(q.key).classList.add('invalid'); });
+      questionNode(open[0].key).scrollIntoView({ behavior: 'smooth', block: 'center' });
+      return '「' + open[0].label + '」を選択してください';
     }
     var missing = Object.keys(state.avail).filter(function (k) { return !isCode(state.avail[k]); });
     if (missing.length > 0) {
