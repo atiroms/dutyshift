@@ -11,6 +11,7 @@ browser console, and the month switcher swaps between the two sample months.
     python gas/preview.py --ym 202701 --section 5 --previous
     python gas/preview.py --rules two_doctors --section 0       # a template of script/rules_template/
     python gas/preview.py --rules ~/dutyshift_rules.json        # the 設定 tab's ファイルに書き出す
+    python gas/preview.py --all                                 # with everything of 設定 → 先生のページ on
 
 The page data is built by the same code "Ask" uses (script/webform.py::build_webform_spec);
 the one-doctor slice mirrors gas/Code.gs::buildPayload_.
@@ -49,8 +50,11 @@ window.google = { script: { run: (function () {
           return o ? o.name : null;
         };
         slot.request = Object.assign({}, request, {
-          to_name: name(slot.options, request.to) || '担当なし', oc_to_name: name(slot.oc_options, request.oc_to)
+          to_name: name(slot.options, request.to) || '担当なし', oc_to_name: name(slot.oc_options, request.oc_to),
+          back_label: ((swap.exchange || {})[request.to] || []).filter(function (x) { return x.slot === request.back; })
+            .map(function (x) { return x.label; })[0] || null
         });
+        if (swap.consent) slot.consent = { to: request.to ? 'waiting' : null, oc_to: request.oc_to ? 'waiting' : null };
       });
       setTimeout(function () { ok(JSON.parse(JSON.stringify(swap))); }, 600);
     },
@@ -58,6 +62,15 @@ window.google = { script: { run: (function () {
       var swap = window.PREVIEW_PAYLOADS[ym].swap;
       swap.slots.forEach(function (slot) { if (slot.slot === key) slot.request = null; });
       setTimeout(function () { ok(JSON.parse(JSON.stringify(swap))); }, 600);
+    },
+    replySwap: function (ym, token, key, reply) {
+      var swap = window.PREVIEW_PAYLOADS[ym].swap;
+      swap.asks.forEach(function (ask) { if (ask.key === key) ask.reply = reply; });
+      setTimeout(function () { ok(JSON.parse(JSON.stringify(swap))); }, 600);
+    },
+    setPin: function (ym, token, pin) {
+      console.log('setPin', pin);
+      setTimeout(function () { ok({ has_pin: pin !== '' }); }, 600);
     },
     getPayload: function (token, ym) {
       setTimeout(function () { ok(JSON.parse(JSON.stringify(window.PREVIEW_PAYLOADS[ym]))); }, 400);
@@ -89,6 +102,7 @@ def build_payload(spec, idx_section, previous, editable, months):
         'days': [dict(day, duties=[d for d in day['duties'] if d in member['duties']]) for day in spec['days']],
         'previous': previous,
         'swap': None,
+        'features': {**spec['options'], 'has_pin': False},
     }
 
 
@@ -117,7 +131,12 @@ def sample_swap(rules, d_cal, id_member, year, month):
                                   index=d_slot['date_duty'], columns=l_id)
     swap = build_swap_spec(rules, year, month, pd.DataFrame(list(dict_seat.items()), columns=['date_duty', 'id_member']),
                            d_member, d_availability, d_cal)
-    names = {m['id_member']: m['name'] for m in swap['members']}
+    names, options = {m['id_member']: m['name'] for m in swap['members']}, swap['options']
+    times, exchange, l_other = swap['duty_times'], {}, []
+    for key, slot in swap['slots'].items():
+        if slot['id_member'] not in (None, id_member) and slot['label']:
+            exchange.setdefault(slot['id_member'], []).append({'slot': key, 'label': slot['label']})
+            l_other.append(slot)
     slots = []
     for key, slot in swap['slots'].items():
         if slot['id_member'] != id_member:
@@ -127,11 +146,16 @@ def sample_swap(rules, d_cal, id_member, year, month):
             return None if i is None else slot['warn_text'][i]
         named = lambda l_option: None if l_option is None else [
             {**o, 'name': names[o['id']], 'warn': o.get('warn'), 'text': text(o.get('text'))} for o in l_option]
-        slots.append({'slot': key, 'label': slot['label'], **{k: slot.get(k) for k in ('main_label', 'oc_label', 'qual_label', 'sub_label')},
+        slots.append({'slot': key, 'label': slot['label'], 'duty': split_date_duty(key)[1], **{k: slot.get(k) for k in ('main_label', 'oc_label', 'qual_label', 'sub_label')},
                       'options': named(slot['options']),
                       'can_clear': slot.get('can_clear', False), 'warn_clear': slot.get('warn_clear'), 'text_clear': text(slot.get('text_clear')),
-                      'oc_options': named(slot.get('oc_options')), 'request': None})
-    return {'slots': slots, 'applied': []}
+                      'oc_options': named(slot.get('oc_options')), 'request': None,
+                      'consent': {'to': None, 'oc_to': None} if options['consent'] else None,
+                      'closed': False, 'time': times.get(split_date_duty(key)[1])})
+    asks = [{'key': 'ask', 'label': l_other[0]['label'], 'from_name': names[l_other[0]['id_member']], 'back_label': None, 'comment': '学会のため', 'reply': None}]
+    return {'slots': slots, 'applied': [], 'asks': asks if options['consent'] else [], 'consent': options['consent'],
+            'exchange': exchange if options['exchange'] else None, 'days_before': options['days_before'], 'ics': options['ics'],
+            'location': swap['location']}
 
 
 def sample_previous(payload):
@@ -184,6 +208,7 @@ def main():
     parser.add_argument('--rules', default=TEMPLATE_DEFAULT, help='a JSON file of rules, or one of the templates: '
                         + ', '.join(name for name, _, _ in list_templates()))
     parser.add_argument('--section', type=int, help="which of the survey's sections, counted from 0")
+    parser.add_argument('--all', action='store_true', help='with everything switched on that the rules can add to the page')
     parser.add_argument('--previous', action='store_true', help='show as if already submitted once')
     parser.add_argument('--out', default=os.path.join(DIR_GAS, 'preview.html'))
     args = parser.parse_args()
@@ -193,10 +218,14 @@ def main():
             rules = Rules(json.load(f))
     else:
         rules = Rules(template(args.rules))
+    if args.all:
+        rules = Rules({**rules.data, 'general': {**rules.data['general'], 'ask_reluctant': True, 'max_ng_days': 5, 'ask_ng_reason': True, 'allow_pin': True,
+                                                 'swap_consent': True, 'swap_exchange': True, 'page_ics': True}})
     year, month = int(args.ym[:4]), int(args.ym[4:])
     year_prev, month_prev = (year, month - 1) if month > 1 else (year - 1, 12)
     ym, ym_prev = f'{year}{month:02d}', f'{year_prev}{month_prev:02d}'
-    months = [{'ym': ym, 'editable': True}, {'ym': ym_prev, 'editable': False, 'swap': True}]
+    months = [{'ym': ym, 'editable': True, 'asks': 0},
+              {'ym': ym_prev, 'editable': False, 'swap': True, 'asks': int(rules.general['swap_consent'])}]
 
     spec, _ = sample_spec(rules, year, month, today)
     l_section = [m['section'] for m in spec['members']]   # sections nobody is asked anything in have no page

@@ -14,10 +14,11 @@
     --sat: #2a72ba;
     --sun: #c8372d;
 
-    /* availability codes: 0 不可 / 1 可 / 2 希望 */
+    /* availability codes: 0 不可 / 1 可 / 2 希望 / 3 できれば避けたい */
     --v0-bg: #7c8492; --v0-fg: #ffffff;
     --v1-bg: var(--tint); --v1-fg: var(--theme-2);
     --v2-bg: var(--theme-2); --v2-fg: #ffffff;
+    --v3-bg: #dfe3e9; --v3-fg: #3f4a5a;
 
     --dock-h: 68px;
   }
@@ -95,13 +96,15 @@
   /* first load of the static page (gas/build_page.py), and a page that can't load at all */
   .boot-msg, .fatal-box { display: none; }
   .booting .boot-msg { display: block; margin: 96px 0 0; text-align: center; color: var(--muted); }
-  .fatal .fatal-box {
+  .fatal .fatal-box:not(.pin-box) {
     display: block; max-width: 480px; margin: 48px auto 0; background: #fff;
     border-radius: 20px; padding: 28px; box-shadow: 0 8px 30px rgba(20, 50, 90, .1);
   }
   .fatal-box h1 { font-size: 18px; margin: 0 0 12px; }
   .fatal-box p { margin: 0; }
-  .booting .page, .booting .dock, .fatal .page, .fatal .dock { display: none; }
+  .locked .pin-box { display: grid; gap: 14px; max-width: 480px; margin: 48px auto 0; background: #fff;
+    border-radius: 20px; padding: 28px; box-shadow: 0 8px 30px rgba(20, 50, 90, .1); }
+  .booting .page, .booting .dock, .fatal .page, .fatal .dock, .locked .page, .locked .dock { display: none; }
 
   /* ------------------------------------------------------------ sheet */
   .sheet {
@@ -138,13 +141,13 @@
   .btn.ghost { background: none; color: var(--muted); }
   .btn:disabled { background: #e4e7ec; color: var(--muted); cursor: default; }
 
-  textarea, .swap-form select, .swap-form input {
+  textarea, .swap-form select, .swap-form input, .pin-box input, .pin-row input {
     display: block; width: 100%; min-width: 0; padding: 11px 12px;
     border: 1px solid transparent; border-radius: 12px; background: var(--bg);
     color: var(--text); font: inherit; font-size: 16px;  /* under 16px, iOS zooms in on focus */
   }
   textarea { resize: vertical; }
-  textarea:focus, .swap-form select:focus, .swap-form input:focus {
+  textarea:focus, .swap-form select:focus, .swap-form input:focus, .pin-box input:focus, .pin-row input:focus {
     outline: none; border-color: var(--theme-1); background: #fff;
   }
   ::placeholder { color: var(--muted); opacity: 1; }
@@ -159,6 +162,7 @@
   .mark.v0 { background: var(--v0-bg); color: var(--v0-fg); font-weight: 600; }
   .mark.v1 { background: var(--v1-bg); color: var(--v1-fg); }
   .mark.v2 { background: var(--v2-bg); color: var(--v2-fg); font-weight: 700; }
+  .mark.v3 { background: var(--v3-bg); color: var(--v3-fg); }
   .mark.unset { box-shadow: inset 0 0 0 2px var(--orange); background: #fff; }
   .mark.flash { animation: flash .9s ease-out; }
   @keyframes flash {
@@ -191,11 +195,14 @@
     width: 100%; height: 30px; padding: 0 8px; cursor: pointer;
     justify-content: space-between; font-size: 13px; white-space: nowrap; overflow: hidden;
   }
+  .chip-blank { height: 30px; }   /* a duty not held that day: as high as a .chip */
   .chip .lb { overflow: hidden; }
   .chip .mk { flex: none; }
   .chip.v0 .mk { font-size: 1.35em; }
   .cal-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 36px; margin-top: 12px; }
   #btn-reset { margin-left: auto; }
+  .ng-limit { margin: 14px 0 0; font-size: 13px; color: var(--muted); }
+  .ng-limit.over { color: var(--sun); font-weight: 600; }
   #summary { display: none; }
   @media (hover: hover) {
     body:not(.readonly) .day-num:hover { background: var(--bg); }
@@ -255,6 +262,11 @@
   .swap-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
   .swap-row > .swap-actions { margin-top: 6px; }
   .swap-note { margin: 0; font-size: 13px; color: var(--muted); }
+  .swap-ask { margin-bottom: 10px; padding: 14px; border-radius: 12px; background: var(--tint); }
+  .swap-ask p { margin: 0; }
+
+  .pin-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+  .pin-row input { flex: 1; min-width: 150px; max-width: 220px; }
 
   /* ------------------------------------------------------------ toast / modal */
   .toast {

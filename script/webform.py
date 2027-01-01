@@ -18,6 +18,8 @@ The same page also takes swap requests once the roster is out: see script/swap.p
 - dutyshift/result/<year>/<month>/webform_response/<id_member>.json -- written by the web app on
   every submission (latest only; webform_response/history/ keeps every submission), read here
   by "Collect" (read_webform_responses).
+- dutyshift/config/webform_pin.json -- written by the web app: hashes of the PINs doctors locked their
+  page with, where the rules allow it. Only ever touched here to drop one somebody forgot (reset_pin).
 
 Weekly schedule: the "weekly" tab of dutyshift/config/member (the roster Google Sheet), kept by
 the admin -- one row per doctor (id_member, 氏名, 職名, then one column per weekday and slot of
@@ -41,16 +43,20 @@ from script.helper import load_email_template, active_members, cell_text
 from script.parameter import str_email_button_html, dict_jpnday
 from script.drive_io import (
     read_json, write_json, write_csv, check_gdrive_folder, list_folder_files, read_json_by_id,
-    read_gsheet, list_gsheet_tabs,
+    read_gsheet, list_gsheet_tabs, get_services, resolve_folder_id, SCOPE_DRIVE_FORMS,
 )
 from script.rules import HOLIDAY, PICKED, parse_staff
 
 FILENAME_WEBFORM = 'webform.json'
 FILENAME_INDEX = 'webform_index.json'
+FILENAME_PIN = 'webform_pin.json'
 NAME_RESPONSE_FOLDER = 'webform_response'
 VERSION_WEBFORM = 1
 
 WEEKLY_TAB = 'weekly'
+
+# The page's answer codes, and what they are in availability.csv: the more, the better
+DICT_CODE = {0: 0.0, 1: 1.0, 2: 2.0, 3: 0.5}   # 不可, 可, 希望, できれば避けたい
 
 
 def norm_id_member(id_member):
@@ -236,6 +242,9 @@ def build_webform_spec(rules, year_plan, month_plan, d_cal, d_cal_duty, d_member
         'days': l_day,
         'sections': l_section,
         'members': l_member,
+        # What gas/Code.gs offers on the page and checks in the answers; one from before these existed ignores them
+        'options': {'reluctant': rules.general['ask_reluctant'], 'max_ng_days': rules.general['max_ng_days'],
+                    'ng_reason': rules.general['ask_ng_reason'], 'pin': rules.general['allow_pin']},
     }
     return spec, sorted(l_title_unmapped), l_name_no_duty, l_name_no_schedule
 
@@ -244,6 +253,21 @@ def read_webform_tokens(service_drive, id_config):
     """{id_member: token} for every doctor ever issued one (webform_index.json)."""
     index = read_json(service_drive, id_config, FILENAME_INDEX, default=None) or {}
     return {norm_id_member(m['id_member']): m['token'] for m in index.get('members', [])}
+
+
+def read_pin_members(service_drive, id_config):
+    """The doctors whose page is locked with a PIN: {id_member}."""
+    return {norm_id_member(i) for i in (read_json(service_drive, id_config, FILENAME_PIN, default=None) or {}).get('members', {})}
+
+
+def reset_pin(config, id_member):
+    """Take the PIN off a doctor's page, for one who forgot it. Their URL alone then opens it again."""
+    services = get_services(config, SCOPE_DRIVE_FORMS)
+    id_config = resolve_folder_id(services.drive, 'config')
+    data = read_json(services.drive, id_config, FILENAME_PIN, default=None) or {}
+    data['members'] = {i: pin for i, pin in data.get('members', {}).items() if norm_id_member(i) != norm_id_member(id_member)}
+    write_json(services.drive, id_config, FILENAME_PIN, data)
+    print('暗証番号を消しました。URL だけで開けるようになります。')
 
 
 def update_webform_index(service_drive, id_config, spec):
@@ -363,7 +387,7 @@ def draft_personal_emails(services, id_template, name_template, d_recipient, **d
 def read_webform_responses(service_drive, id_month, d_cal_duty, d_member, rules):
     """Every doctor's latest web-app submission, shaped like script/collect.py's Google Form
     parse: (d_head, d_availability), row-aligned. d_head has name_jpn_full, timestamp, request and
-    one True/False/NaN column per question of the rules; d_availability has one 0/1/2 (NaN: not
+    one True/False/NaN column per question of the rules; d_availability has one DICT_CODE value (NaN: not
     asked) column per date_duty in d_cal_duty's order. The web app stores each doctor's final
     per-date answers (weekly schedule already applied as the starting values), so no schedule
     logic is needed here."""
@@ -384,7 +408,9 @@ def read_webform_responses(service_drive, id_month, d_cal_duty, d_member, rules)
             continue
         # A gas/Code.gs deployed before 'answers' wrote the two questions it knew at the top level
         dict_answer = {**resp, **(resp.get('answers') or {})}
-        request = (resp.get('request') or '').strip()
+        request, reason = [(resp.get(key) or '').strip() for key in ('request', 'ng_reason')]
+        if reason:
+            request = '（不可の理由）' + reason + ('\n' + request if request else '')
         l_head.append({
             'name_jpn_full': dict_name[id_member],
             'timestamp': resp['submitted_at'],
@@ -392,8 +418,7 @@ def read_webform_responses(service_drive, id_month, d_cal_duty, d_member, rules)
             'request': request if request else np.nan,
         })
         dict_availability = resp.get('availability', {})
-        l_availability.append([float(dict_availability[dd]) if dict_availability.get(dd) in (0, 1, 2) else np.nan
-                               for dd in l_date_duty])
+        l_availability.append([DICT_CODE.get(dict_availability.get(dd), np.nan) for dd in l_date_duty])
 
     d_head = pd.DataFrame(l_head, columns=['name_jpn_full', 'timestamp'] + list(rules.questions) + ['request'])
     d_availability = pd.DataFrame(l_availability, columns=l_date_duty, dtype=float)

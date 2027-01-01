@@ -13,7 +13,11 @@ for another doctor to take one. The two sides only share Drive files:
   the page show the section (until the end of that month).
 - dutyshift/result/<year>/<month>/swap_request/<id_member>.json -- written by the web app: that
   doctor's requests, one per seat (a new one for the same seat replaces it, a withdrawn one is
-  deleted); swap_request/history/ keeps every version. Read here by read_swap_requests.
+  deleted); swap_request/history/ keeps every version. Read here by read_swap_requests. Where the rules
+  allow exchanges (swap_exchange), a request may name a seat of the other doctor's in return ("back").
+- dutyshift/result/<year>/<month>/swap_consent.json -- written by the web app, where the rules ask for
+  it (swap_consent): what the doctors named in requests say to them, {key: {from, to, reply, ...}}. key:
+  the seat, or "<seat>#oc" for the on-call doctor the request names.
 
 Nothing is applied automatically: the 交代 tab (script/replace.py) shows the requests and the
 operator applies them.
@@ -29,13 +33,15 @@ from script.drive_io import (
     get_services, prep_drive_paths, read_csv, read_member_matrix_csv, read_json, write_json,
     check_gdrive_folder, list_folder_files, read_json_by_id, SCOPE_DRIVE_FORMS,
 )
-from script.helper import read_roster, active_members
+from script.conflicts import RosterCheck, slot_problems, problem_text, qualified_doctors
+from script.helper import prep_assign_previous, read_roster, read_slots, active_members
 from script.rules import month_rules, split_date_duty, slot_of
 from script.webform import (
     FILENAME_INDEX, FILENAME_WEBFORM, norm_id_member,
 )
 
 FILENAME_SWAP = 'swap.json'
+FILENAME_CONSENT = 'swap_consent.json'
 NAME_REQUEST_FOLDER = 'swap_request'
 VERSION_SWAP = 1
 
@@ -57,43 +63,6 @@ def _holders(dict_seat):
 ###############################################################################
 # What a swap does to the qualifications a day needs
 ###############################################################################
-def backup_problem(rules, qualified, dict_slot, date, backup):
-    """What is wrong with a back-up duty (duties[].backup_for) on one day, as script/assign.py
-    would have it: taken by a qualified doctor if nobody in its main duties is qualified, else by
-    nobody. dict_slot: {slot: [id_member, ...]}. Returns None, 'oc_needed' or 'oc_unneeded'."""
-    key, set_qualified = '{}_{}'.format(date, backup), qualified[rules.duty[backup]['backup_without']]
-    l_main = [m for main in rules.duty[backup]['backup_for'] for m in dict_slot.get('{}_{}'.format(date, main), [])]
-    if key not in dict_slot or not l_main:
-        return None
-    if set_qualified & set(l_main):
-        return 'oc_unneeded' if dict_slot[key] else None
-    return None if set_qualified & set(dict_slot[key]) else 'oc_needed'
-
-
-def _slot_problems(rules, qualified, dict_slot, key):
-    """The problems of one slot that depend on who has which qualification: {(code, subject)}.
-    Codes of the back-up duties it is part of, and 'need' per missing duties[].need."""
-    date, duty = split_date_duty(key)
-    l_backup = [duty] if duty in rules.backups else rules.backup_of(duty)
-    set_problem = {(backup_problem(rules, qualified, dict_slot, date, backup), backup) for backup in l_backup}
-    for q, n in rules.duty[duty]['need'].items() if duty in rules.duty else ():
-        if dict_slot.get(key) and sum(m in qualified[q] for m in dict_slot[key]) < n:
-            set_problem.add(('need', q))
-    return {(code, subject) for code, subject in set_problem if code}
-
-
-def _problem_text(rules, code, subject, key):
-    if code == 'need':
-        return '{}が {} 名必要ですが、足りなくなります'.format(
-            rules.qualification[subject]['name'], rules.duty[split_date_duty(key)[1]]['need'][subject])
-    name, label = rules.qualification[rules.duty[subject]['backup_without']]['name'], rules.label[subject]
-    if code == 'oc_needed':
-        return '{}が不在になるため、{}（{}）が必要です'.format(name, label, name)
-    duty = split_date_duty(key)[1]
-    main = duty if duty != subject else rules.duty[subject]['backup_for'][0]
-    return '{}が{}になるため、{}は不要になります'.format(rules.label[main], name, label)
-
-
 def pairing_warnings(rules, d_change, d_member, d_roster):
     """What applying all of d_change (columns date_duty -- the seat --, id_member; NaN = leave
     empty) together does to the qualifications each day needs: {seat: warning text}. Judged on the
@@ -102,13 +71,13 @@ def pairing_warnings(rules, d_change, d_member, d_roster):
     before = {seat: _as_id(i) for seat, i in zip(d_roster['date_duty'], d_roster['id_member'])}
     change = {seat: _as_id(i) for seat, i in zip(d_change['date_duty'], d_change['id_member'])}
     dict_before, dict_after = _holders(before), _holders({**before, **change})
-    qualified = {q: {i for i, flag in rules.flags(d_member, q).items() if flag} for q in rules.qualification}
+    qualified = qualified_doctors(rules, d_member)
     dict_warning = {}
     for seat in change:
         key = slot_of(seat)
-        l_new = _slot_problems(rules, qualified, dict_after, key) - _slot_problems(rules, qualified, dict_before, key)
+        l_new = slot_problems(rules, qualified, dict_after, key) - slot_problems(rules, qualified, dict_before, key)
         if l_new:
-            dict_warning[seat] = '。'.join(_problem_text(rules, code, subject, key) for code, subject in sorted(l_new))
+            dict_warning[seat] = '。'.join(problem_text(rules, code, subject, key) for code, subject in sorted(l_new))
     return dict_warning
 
 
@@ -124,7 +93,7 @@ def overlap_warnings(rules, d_change, d_member, d_roster, dict_neighbor=None, di
     dict_seat = {seat: _as_id(i) for seat, i in zip(d_roster['date_duty'], d_roster['id_member'])}
     change = {seat: _as_id(i) for seat, i in zip(d_change['date_duty'], d_change['id_member'])}
     after = {**(dict_neighbor or {}), **_holders({**dict_seat, **change})}
-    qualified = {q: {i for i, flag in rules.flags(d_member, q).items() if flag} for q in rules.qualification}
+    qualified = qualified_doctors(rules, d_member)
     dict_row = {int(m['id_member']): m for _, m in d_member.iterrows()}
     l_forbidden = rules.forbidden_groups() + [[(a, 0), (b, offset)] for a, b, offset in rules.time_overlaps()]
 
@@ -165,6 +134,26 @@ def overlap_warnings(rules, d_change, d_member, d_roster, dict_neighbor=None, di
     return dict_warning
 
 
+def company_warnings(check, d_change, d_roster):
+    """Rules on who is on duty with whom, hours, weekends off and who still works here that applying all of
+    d_change together would break, and that weren't broken before: {seat: warning text}. check:
+    script/conflicts.py::RosterCheck."""
+    before = {seat: _as_id(i) for seat, i in zip(d_roster['date_duty'], d_roster['id_member'])}
+    change = {seat: _as_id(i) for seat, i in zip(d_change['date_duty'], d_change['id_member'])}
+    after = {**before, **change}
+    set_old = set(check.problems(_holders(before)))
+    dict_text = {}
+    for p in check.problems(_holders(after)):
+        if p in set_old or not (p.kind in ('company', 'hours', 'weekend') or (p.kind == 'who' and check.facts.period)):
+            continue
+        set_date = {split_date_duty(key)[0] for key in p.keys}
+        l_seat = [seat for seat in change if slot_of(seat) in p.keys] or [seat for seat in change if split_date_duty(seat)[0] in set_date] \
+            or [seat for seat, m in change.items() if m == p.id_member]
+        for seat in l_seat[:1]:
+            dict_text.setdefault(seat, []).append(p.text)
+    return {seat: '。'.join(dict.fromkeys(l_text)) for seat, l_text in dict_text.items()}
+
+
 ###############################################################################
 # Who can take a slot over
 ###############################################################################
@@ -193,8 +182,10 @@ def _matters(rules, duty):
     return list(dict.fromkeys([rules.duty[b]['backup_without'] for b in rules.backup_of(duty)] + list(rules.duty[duty]['need'])))
 
 
-def build_swap_spec(rules, year_plan, month_plan, d_roster, d_member, d_availability, d_cal, previous=None, changed_at=None):
-    """swap.json's content. previous: the swap.json being replaced; a seat whose doctor is still
+def build_swap_spec(rules, year_plan, month_plan, d_roster, d_member, d_availability, d_cal, previous=None, changed_at=None,
+                    check=None):
+    """swap.json's content. check: conflicts.py::RosterCheck, to put the doctors who break the fewest rules
+    first (general.swap_sort). previous: the swap.json being replaced; a seat whose doctor is still
     the same keeps its "since". A seat whose doctor changed gets changed_at (a UTC ISO time when
     the change is an applied swap -- requests made before it are done with -- else None)."""
     d_active = active_members(d_member)
@@ -202,9 +193,10 @@ def build_swap_spec(rules, year_plan, month_plan, d_roster, d_member, d_availabi
     dict_seat = {seat: _as_id(i) for seat, i in zip(d_roster['date_duty'], d_roster['id_member'])}
     dict_slot = _holders(dict_seat)
     dict_label = {int(d): label for d, label in zip(d_cal['date'], d_cal['title_date'])}
-    qualified = {q: {i for i, flag in rules.flags(d_member, q).items() if flag} for q in rules.qualification}
+    qualified = qualified_doctors(rules, d_member)
     dict_previous = (previous or {}).get('slots', {})
     dict_order = {duty: i for i, duty in enumerate(rules.l_duty)}
+    l_problem = check.problems(dict_slot) if check is not None else None
 
     slots = {}
     for seat in sorted(dict_seat, key=lambda s: (split_date_duty(s)[0], dict_order.get(split_date_duty(s)[1], 99), len(s), s)):
@@ -219,7 +211,7 @@ def build_swap_spec(rules, year_plan, month_plan, d_roster, d_member, d_availabi
         key = slot_of(seat)
         l_id, l_id_sub = swap_candidates(rules, key, dict_slot[key], d_availability, d_active, id_member)
         dict_group = {**{i: 'sub' for i in l_id_sub}, **{i: 'candidate' for i in l_id}}
-        before = _slot_problems(rules, qualified, dict_slot, key)
+        before = slot_problems(rules, qualified, dict_slot, key)
         l_text = []   # what the choices would bring about, in words: each text once
 
         def warn_for(id_new):
@@ -227,10 +219,10 @@ def build_swap_spec(rules, year_plan, month_plan, d_roster, d_member, d_availabi
             'text': the place of its text in l_text}; {'warn': None}: nothing."""
             after = {**dict_slot, key: [i for i in dict_slot[key] if i != id_member] + ([] if id_new is None else [id_new])}
             # An on-call doctor becoming necessary comes first: the page then asks who it will be
-            l_new = sorted(_slot_problems(rules, qualified, after, key) - before, key=lambda problem: (problem[0] == 'need', problem))
+            l_new = sorted(slot_problems(rules, qualified, after, key) - before, key=lambda problem: (problem[0] == 'need', problem))
             if not l_new:
                 return {'warn': None}
-            text = '。'.join(_problem_text(rules, code, subject, key) for code, subject in l_new) + '。'
+            text = '。'.join(problem_text(rules, code, subject, key) for code, subject in l_new) + '。'
             if text not in l_text:
                 l_text.append(text)
             return {'warn': l_new[0][0], 'text': l_text.index(text)}
@@ -239,6 +231,12 @@ def build_swap_spec(rules, year_plan, month_plan, d_roster, d_member, d_availabi
         slot['warn_text'] = l_text
         slot['options'] = [{'id': i, 'group': dict_group.get(i, 'other'), **warn_for(i)}
                            for i in l_active if i not in dict_slot[key]]
+        if check is not None:
+            dict_rank = {}
+            for o in slot['options']:
+                l_new = check.for_doctor(dict_slot, key, o['id'], id_member, l_problem)
+                dict_rank[o['id']] = (sum(p.level == 'hard' for p in l_new), len(l_new))
+            slot['options'].sort(key=lambda o: dict_rank[o['id']])
         l_matter = [rules.qualification[q] for q in _matters(rules, duty)]
         if l_id_sub:
             slot['sub_label'] = '交代候補（{}が異なる）'.format('、'.join(
@@ -272,6 +270,11 @@ def build_swap_spec(rules, year_plan, month_plan, d_roster, d_member, d_availabi
         'members': [{'id_member': int(i), 'name': str(n).replace('　', ' ')}
                     for i, n in zip(d_active['id_member'], d_active['name_jpn_full'])],
         'slots': slots,
+        # What gas/Code.gs offers on the page; one from before these existed ignores them
+        'options': {'consent': rules.general['swap_consent'], 'exchange': rules.general['swap_exchange'],
+                    'days_before': rules.general['swap_days_before'], 'ics': rules.general['page_ics']},
+        'duty_times': {key: [d['start'], d['end']] for key, d in rules.duty.items()},
+        'location': rules.general['location'],
     }
 
 
@@ -294,18 +297,24 @@ def publish_swap(services, dp, year_plan, month_plan, open_page=False, changed_a
         return False
     if read_json(services.drive, dp.id_month, FILENAME_WEBFORM, default=None) is None:
         return False
+    rules = month_rules(dp)
+    d_cal, d_slot = read_slots(dp, rules)
+    d_member = read_csv(services.drive, dp.id_month, 'member.csv')
+    d_availability = read_member_matrix_csv(services.drive, dp.id_month, 'availability.csv')
+    check = RosterCheck(rules, year_plan, month_plan, d_cal, d_slot, d_member, prep_assign_previous(dp, year_plan, month_plan, quiet=True),
+                        availability=d_availability.to_dict('index')) if rules.general['swap_sort'] else None
     spec = build_swap_spec(
-        month_rules(dp), year_plan, month_plan,
-        read_roster(services.drive, dp.id_month),
-        read_csv(services.drive, dp.id_month, 'member.csv'),
-        read_member_matrix_csv(services.drive, dp.id_month, 'availability.csv'),
-        read_csv(services.drive, dp.id_month, 'calendar.csv'),
-        previous=read_json(services.drive, dp.id_month, FILENAME_SWAP, default=None), changed_at=changed_at)
+        rules, year_plan, month_plan, read_roster(services.drive, dp.id_month), d_member, d_availability, d_cal,
+        previous=read_json(services.drive, dp.id_month, FILENAME_SWAP, default=None), changed_at=changed_at, check=check)
     write_json(services.drive, dp.id_month, FILENAME_SWAP, spec)
-    if not entry.get('swap'):
-        entry['swap'] = True
+    # "consent" tells the page of another month to look for colleagues waiting for an answer here
+    flags = {'swap': True, **({'consent': True} if rules.general['swap_consent'] else {})}
+    if any(entry.get(key) != value for key, value in flags.items()):
+        is_new = not entry.get('swap')
+        entry.update(flags)
         write_json(services.drive, dp.id_config, FILENAME_INDEX, index)
-        print('個人ページで、この月の変更申請の受付を始めました。')
+        if is_new:
+            print('個人ページで、この月の変更申請の受付を始めました。')
     return True
 
 
@@ -318,10 +327,11 @@ def utc_now_iso():
 ###############################################################################
 def read_swap_requests(config, year_plan, month_plan):
     """This month's requests from the personal pages, one dict per changed seat (a request that
-    also names an on-call doctor gives two): date_duty (the seat), ymd/year/month/date/duty/
+    also names an on-call doctor, or a seat to take in exchange, gives two): date_duty (the seat), ymd/year/month/date/duty/
     duty_label, id_member (the new doctor; None = leave empty), id_member_from (who held it when
-    requested; None = nobody), name_jpn_full, timestamp, requester, comment. Requests made before
-    the seat's latest applied swap are left out: they're done with."""
+    requested; None = nobody), name_jpn_full, timestamp, requester, comment; consent: what the new doctor
+    says, 'yes' | 'no' | 'waiting' | '' (not asked); link: the other seat of an exchange, '' without one.
+    Requests made before the seat's latest applied swap are left out: they're done with."""
     services = get_services(config, SCOPE_DRIVE_FORMS)
     dp = prep_drive_paths(config, services, year_plan, month_plan, prefix_dir='', make_data_dir=False)
     result = check_gdrive_folder(services.drive, dp.id_month, NAME_REQUEST_FOLDER)
@@ -331,10 +341,20 @@ def read_swap_requests(config, year_plan, month_plan):
     spec = read_json(services.drive, dp.id_month, FILENAME_SWAP, default=None) or {}
     dict_slot = spec.get('slots', {})
     dict_name = {m['id_member']: m['name'] for m in spec.get('members', [])}
+    dict_consent = (read_json(services.drive, dp.id_month, FILENAME_CONSENT, default=None) or {}).get('consents', {}) \
+        if rules.general['swap_consent'] else None
+
+    def consent_to(key, req, id_requester, id_new):
+        if dict_consent is None or id_new is None or id_new == id_requester:
+            return ''
+        consent = dict_consent.get(key) or {}
+        if consent.get('requested_at') != req['requested_at'] or consent.get('reply') is None:
+            return 'waiting'
+        return 'yes' if consent['reply'] else 'no'
 
     l_request = []
 
-    def add(seat, id_new, id_from, record, req):
+    def add(seat, id_new, id_from, record, req, consent='', link=''):
         since = dict_slot.get(seat, {}).get('since')
         if since and pd.Timestamp(req['requested_at']) < pd.Timestamp(since):
             return
@@ -345,6 +365,7 @@ def read_swap_requests(config, year_plan, month_plan):
             'id_member': id_new, 'id_member_from': id_from,
             'name_jpn_full': '' if id_new is None else dict_name.get(id_new, str(id_new)),
             'timestamp': req['requested_at'], 'requester': record.get('name', ''), 'comment': req.get('comment') or '',
+            'consent': consent, 'link': link,
         })
 
     for file in list_folder_files(services.drive, result['id_folder_child']):
@@ -353,11 +374,14 @@ def read_swap_requests(config, year_plan, month_plan):
         record = read_json_by_id(services.drive, file['id'])
         id_requester = norm_id_member(record.get('id_member'))
         for seat, req in (record.get('requests') or {}).items():
-            add(seat, req.get('to'), id_requester, record, req)
+            consent, back = consent_to(seat, req, id_requester, req.get('to')), req.get('back') or ''
+            add(seat, req.get('to'), id_requester, record, req, consent, back)
+            if back:
+                add(back, id_requester, req.get('to'), record, req, consent, seat)
             if req.get('oc_to') is not None:
                 date, duty = split_date_duty(seat)
                 seat_backup = dict_slot.get(seat, {}).get('oc_slot') or next(
                     ('{}_{}'.format(date, b) for b in rules.backup_of(duty) if '{}_{}'.format(date, b) in dict_slot), None)
                 if seat_backup:
-                    add(seat_backup, req['oc_to'], None, record, req)
+                    add(seat_backup, req['oc_to'], None, record, req, consent_to(seat + '#oc', req, id_requester, req['oc_to']))
     return l_request

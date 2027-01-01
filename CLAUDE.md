@@ -148,7 +148,8 @@ re-optimizing after the provisional roster went out) asks for confirmation first
    (`webform.json` → the web app's `webform_response/<id_member>.json` files via
    `script/webform.py::read_webform_responses`; else the Google Form via `_parse_form_responses`;
    both present → error), both readers returning the same shape. Four separate actions:
-   `survey_status` (read-only table: who answered, when, ◎/× counts, comments);
+   `survey_status` (read-only table: who answered, when, ◎/△/× counts, comments; clicking a doctor opens
+   their page, copies its link or a message, or takes off a forgotten PIN);
    `draft_reminder` (drafts, never sends, a reminder to not-yet-answered doctors — Google Form:
    one Bcc'd draft; web app: one personal draft each with their own URL; wording from
    `dutyshift/template/reminder.json`, deadline from `deadline.json`);
@@ -158,9 +159,11 @@ re-optimizing after the provisional roster went out) asks for confirmation first
    collected is final; only answers for duties the doctor may take by the present roster count, and
    a doctor whose page didn't have a duty they may take counts as 不可 for it and is named in
    the log); `set_survey_open` (reopen, e.g. for a late answer, then collect again).
-4. **割当 (Assign)** — the month's roster as a grid (`script/helper.py::load_assign_view`: dates ×
-   duties, a chip per doctor, per-doctor counts, warnings from `deviation_summary.csv`/
-   `closeduty.csv`). Clicking a cell pins a doctor there (menu grouped by their answer ◎/○/×);
+4. **割当 (Assign)** — the month's roster as a grid (`script/assign_view.py::load_assign_view`: dates ×
+   duties, a chip per doctor, per-doctor counts, warnings: missed targets, what the roster breaks of the
+   rules, and why a seat is open, from `script/conflicts.py::RosterCheck`). Clicking a cell pins a doctor there
+   (menu grouped by their answer ◎/○/△/×, those who break the fewest rules first, with what they would
+   break);
    pins are written to `assign_manual.csv` (`write_manual_assign`) when the optimizer runs. A pinned
    doctor gets the slot whatever the rules say, with a [注意] line for each rule broken. Two
    pinned slots that overlap lift the overlap rule only if both are the same
@@ -187,7 +190,9 @@ re-optimizing after the provisional roster went out) asks for confirmation first
    say what they said then (`seed_params`), so a change in the 設定 tab always takes effect. A
    successful run also updates the sheet and, if the month is already on the calendar, offers the
    calendar changes (below). Re-running after the provisional roster went out asks first, since it
-   rebuilds the roster and drops swaps applied since.
+   rebuilds the roster and drops swaps applied since. Several rosters to choose from (`n_candidate`), putting in
+   only the pinned doctors, making only part of the roster anew (`scope`), and 変更履歴 with going back to an
+   earlier version are in `script/versions.py`; all of them go on to the sheet and calendar the same way.
 5. **通知・公開 (Notify)** — four steps: `script/notify.py::create_assignment_sheet`
    (the human-readable "調整結果" Google Sheet `assignment_<yyyymm>`: same file and link every
    time, each run adds a roster tab `ver.<yyyymmdd>` (`_2`, `_3`, … on the same day) rather than
@@ -205,7 +210,8 @@ re-optimizing after the provisional roster went out) asks for confirmation first
    `draft_fixed_notification` (drafts, never sends, an email
    announcing the finalized roster, drafted the same way, Bcc'd also to the extras configured in
    `dutyshift/config/config.json`'s `l_email_extra_fixed`, wording from
-   `dutyshift/template/fixed.json`).
+   `dutyshift/template/fixed.json`). Below them, 印刷・共有 (`script/export.py`): a one-page PDF, a CSV, and a
+   picture or text on the clipboard.
 6. **交代 (Replace)** — **independent of the month selector**: from the provisional roster until
    the end of the month, swap requests (from the 変更申請 section of the doctors' survey pages,
    `script/swap.py::read_swap_requests`, and from the old standing Google Form for as long as
@@ -221,7 +227,9 @@ re-optimizing after the provisional roster went out) asks for confirmation first
    whose roster already went out. Applying runs `replace_assignment` per month, updates each
    month's sheet, and for months already on the calendar shows the calendar changes for
    confirmation before publishing them.
-7. **設定 (Rules)** — `script/gui_rules.py`: edits the rules, either the **standard** ones
+7. **集計 (Statistics)** — `script/stats.py`: duties per doctor over several months, with overtime and allowances
+   where the rules give any, and the month's time sheet, both as CSV. Read-only.
+8. **設定 (Rules)** — `script/gui_rules.py`: edits the rules, either the **standard** ones
    (`config/rules.json`, used by every month published from then on) or **one month's own**
    (`result/<year>/<month>/rules.json` with `month_only`). Every edit is checked at once
    (`rules.py::validate`: errors block saving, warnings don't). Templates, file export/import, and a
@@ -267,17 +275,22 @@ argument (`config`). Nothing under the Drive `dutyshift` folder is version-contr
 | `script/first_setup.py` | A new department's start: what is missing on Drive, creating the roster sheet and the email templates from the rules, and `config.json`'s fields. |
 | `script/drive_io.py` | Google Drive-backed data I/O layer: OAuth credential caching/reuse (`get_credentials`/`get_services`), Drive folder resolution/creation, `read_csv`/`write_csv`/`read_gsheet`/`read_json`/`write_json`/`get_file_web_link`/`list_month_folders`, and `prep_drive_paths`. No pipeline logic. |
 | `script/parameter.py` | The few constants that are the same for every department: weekday names, the notification emails' button, the calendar's retries. Not the place for anything a department may want differently. |
-| `script/helper.py` | Shared building blocks: the solver (`make_solver`), the roster of doctors (`read_member`, `split_lim`, `score_groups`, `ensure_member_sheet`), `load_drive_config`/`load_email_template` (read fresh from Drive on every call), the month's calendar and slots (`prep_calendar`, `read_slots`), earlier months (`prep_assign_previous`, `past_score`), the 割当 grid's data (`load_assign_view`) and pins (`write_manual_assign`), and the result CSVs (`save_results`). |
+| `script/helper.py` | Shared building blocks: the solver (`make_solver`), the roster of doctors (`read_member`, `split_lim`, `score_groups`, `ensure_member_sheet`), `load_drive_config`/`load_email_template` (read fresh from Drive on every call), the month's calendar and slots (`prep_calendar`, `read_slots`), earlier months (`prep_assign_previous`, `past_score`), pins (`write_manual_assign`), and the result CSVs (`save_results`). |
 | `script/roster.py` | The 名簿 step: create the month's roster tab and check it before the survey. |
 | `script/form.py` | Builds the monthly availability survey: web app (via `script/webform.py`) or Google Form. |
 | `script/webform.py` | Web-app survey's Python side: reads the `weekly` tab, builds/publishes `webform.json`, keeps `webform_index.json` (tokens, months, `closed_at`), picks the link address (`survey_base_url`), drafts personal emails, reads `webform_response/*.json`. |
 | `script/collect.py` | Survey answers: status table, reminder drafts, close/reopen, and collecting them into an availability matrix. |
 | `script/count.py` | The optimizer's first stage: how many duties of each kind every doctor gets (`plan_counts`), by a fast local search and then an exact model that proves or improves it. |
 | `script/assign.py` | The second stage, who takes which slot (`build_assign_model`, `solve` with its recovery from contradicting limits), and the whole run (`optimize_count_and_assign`). |
+| `script/conflicts.py` | What a roster breaks of the rules, whoever made it (`RosterCheck`): warnings, who could take a slot, why nobody can; and what the roster of doctors says about single doctors (`doctor_facts`). |
+| `script/versions.py` | The month's other rosters: those to choose from, earlier ones, and changing single slots without the optimizer. |
+| `script/assign_view.py` | What the 割当 tab shows, in one read (`load_assign_view`). |
+| `script/stats.py` | The 集計 tab: counts over several months, the time sheet, CSV files. |
+| `script/export.py` | The roster to print or pass on: PDF, picture, text. |
 | `script/ect_leader.py` | The rules' `leader`: whose team is kept out of a duty that day (by default ECT当番). From the roster's column, and for some weekdays from an external hand-kept Google Sheet (`config.json`'s `id_ect_leader`). |
 | `script/notify.py` | Creates the assignment Google Sheet, drafts drop-in/fixed notification emails, and publishes/diffs the schedule against Google Calendar events. |
 | `script/swap.py` | Swap requests from the doctors' survey pages: builds/publishes `swap.json` (each slot's holder, 交代候補, what each choice would break), reads `swap_request/*.json`, and holds the rules on what a swap may break and the 代理候補 rule shared with the calendar. |
-| `script/replace.py` | Shift-swap requests on the operator's side: merges page and Google-Form requests, checks and applies them (both the current and the next month). |
+| `script/replace.py` | Shift-swap requests on the operator's side: merges page and Google-Form requests, checks and applies them (both the current and the next month). `rewrite_roster` is how any change but the optimizer's makes a roster the month's. |
 | `script/check.py` | Small sanity-check helpers. |
 | `gas/` | The web app itself (Google Apps Script: `Code.gs` + `index`/`style`/`art`/`app.html`), deployed by hand; `gas/build_page.py` builds the static page `web/index.html` doctors open (GitHub Pages); `gas/preview.py` renders it locally with sample data. See `gas/README.md`. |
 | `web/index.html` | Generated by `gas/build_page.py`, committed, and published to GitHub Pages by `.github/workflows/pages.yml`. Don't edit by hand. |
@@ -316,6 +329,11 @@ argument (`config`). Nothing under the Drive `dutyshift` folder is version-contr
 - **Holidays** are passed per run as a plain list of day-of-month integers (`l_holiday`), on top of
   the rules' days off every week and every year. A holiday on a day that isn't off anyway goes by
   the rules' 祝 column (`Rules.day_kind`).
+- **New rules are off by default** and must leave a department that doesn't use them with the very same model:
+  add variables and constraints only if the rule is there. A rule about who is on duty goes into the model
+  (`assign.py`) *and* into `conflicts.py::RosterCheck.problems`, which everything that warns is built on.
+- **Answers** are 0 / 1 / 2 and, where `ask_reluctant` is on, 0.5 (△; 3 in the page's files): test for
+  `> 0`, don't cast to `int`.
 - **Pins win over every rule**, and the log says which one each breaks. A rule added to the
   optimizer must be lifted for pinned slots too, or one pin makes the whole month infeasible, and
   note that in the model's `l_lifted` (`script/assign.py`), which is what the log is written from.
@@ -330,16 +348,18 @@ argument (`config`). Nothing under the Drive `dutyshift` folder is version-contr
     Drive.
   - `config/webform_index.json`: the web-app survey's permanent per-doctor tokens and the
     published months, written by "Ask".
+  - `config/webform_pin.json`: hashes of the PINs doctors locked their page with, written by the web app.
   - `config/solver_presets.json`: the 割当 tab's named settings.
   - `template/<name>.json`: one file per notification email — `announce`/`reminder`/`dropin`/`fixed`,
     each `{subject, body, button_label}` — read fresh via `load_email_template`. Like for
     `config.json`, a missing file is an error, not a silent default; 準備・接続先 creates starting ones.
   - `result/<year>/<month, zero-padded>/` (e.g. `result/2026/08/`): the month's `rules.json`, the live
     CSVs, the survey — `webform.json` + `webform_response/` or the `form_<yyyymm>` Google Form —
-    `swap.json` + `swap_request/`, `deadline.json`, `progress.json`, `solver_params.json`, and the
-    `assignment_<yyyymm>` sheet. Beneath it, `<prefix>_<timestamp>/` folders (`form_`, `clct_`,
+    `swap.json` + `swap_request/` + `swap_consent.json`, `deadline.json`, `progress.json`,
+    `solver_params.json`, `candidates.json` (rosters to choose from), and the `assignment_<yyyymm>` sheet. Beneath it, `<prefix>_<timestamp>/` folders (`form_`, `clct_`,
     `asgn_`, `rplc_`) hold a timestamped snapshot from each run of a stage that writes results,
-    alongside the live copy — the only audit trail this system has.
+    alongside the live copy — the only audit trail this system has, and what 変更履歴 lists
+    (`note.json` in each says what made it).
 
   `script/drive_io.py::month_folder_path(year, month)` is the single source of truth for that path
   shape and `prep_drive_paths` resolves/creates it — don't hand-build Drive paths elsewhere.
@@ -357,7 +377,10 @@ argument (`config`). Nothing under the Drive `dutyshift` folder is version-contr
   their own data. The one exception is `buildSwap_`: for the doctor's *own* slots it also returns
   colleagues' names, which of them are 交代候補 (as on the shared calendar), and what choosing them
   would do to the qualifications the slot needs (which implies who has them) -- never other doctors'
-  duties, answers or requests.
+  duties, answers or requests, except where the rules say so: with `swap_exchange` the slots a
+  colleague could give in return, with `swap_consent` a colleague's request to this very doctor.
+  Every new server function also needs its action in `doPost`, an entry in the shim of
+  `gas/build_page.py` and one in the mock of `gas/preview.py`.
 - **Duties that take a qualification** (`require`, by default ECT当番) are asked of each doctor who has
   it (`duties` per member in `webform.json`, on top of the section's). The Google Form can't ask by
   doctor: there, and in months from before the page asked, `duty.csv` has no such rows and

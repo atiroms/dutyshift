@@ -3,16 +3,19 @@ and apply the ones chosen in the 交代 tab."""
 import calendar
 import numpy as np, pandas as pd
 from script.helper import (
-    read_form_response, load_drive_config, read_roster, roster_by_slot, read_slots, past_score, previous_month, save_results,
+    read_form_response, load_drive_config, read_roster, roster_by_slot, read_slots, past_score, previous_month, prep_assign_previous, save_results,
+    release_manual_assign,
 )
 from script.drive_io import (
     get_services, prep_drive_paths, read_csv, read_member_matrix_csv, read_member_keyed_csv,
     resolve_folder_id, find_file_id, list_month_folders, month_folder_path, SCOPE_DRIVE_FORMS,
 )
-from script.swap import read_swap_requests, publish_swap, pairing_warnings, overlap_warnings, utc_now_iso
+from script.conflicts import RosterCheck
+from script.swap import read_swap_requests, publish_swap, pairing_warnings, overlap_warnings, company_warnings, utc_now_iso
 from script.ect_leader import read_leaders
 from script.progress import mark_progress
 from script.rules import month_rules, slot_of, split_date_duty
+from script.versions import write_note
 
 
 # The old standing swap-request Google Form, and what its choices mean. Only ever used by the
@@ -23,7 +26,8 @@ DICT_REPLACE_DUTY = {'午前日直': 'am', '午後日直': 'pm', '休日日直':
 
 
 L_COL_REQUEST = ['date_duty', 'ymd', 'year', 'month', 'date', 'duty', 'duty_label', 'name_jpn_full', 'timestamp',
-                 'source', 'id_member_web', 'id_member_from', 'requester', 'comment']
+                 'source', 'id_member_web', 'id_member_from', 'requester', 'comment', 'consent', 'link']
+DICT_CONSENT = {'yes': '相手の先生は承諾済みです', 'waiting': '相手の先生の承諾がまだです', 'no': '相手の先生が辞退しています'}
 
 
 def _read_form_requests(services):
@@ -34,7 +38,7 @@ def _read_form_requests(services):
     d_replace = d_replace.assign(**{part: [int(ymd.split('-')[i]) for ymd in d_replace['ymd']]
                                     for i, part in enumerate(['year', 'month', 'date'])},
                                  duty=d_replace['duty_label'].map(DICT_REPLACE_DUTY), source='form',
-                                 id_member_web=np.nan, id_member_from=np.nan, requester='', comment='')
+                                 id_member_web=np.nan, id_member_from=np.nan, requester='', comment='', consent='', link='')
     d_replace['date_duty'] = ['{}_{}'.format(date, label if pd.isna(duty) else duty)
                               for date, duty, label in zip(d_replace['date'], d_replace['duty'], d_replace['duty_label'])]
     return d_replace[L_COL_REQUEST]
@@ -90,6 +94,10 @@ def _swap_warnings(services, dp, rules, year_plan, month_plan, d_change, d_membe
     l_dict = [pairing_warnings(rules, d_change, d_member, d_roster),
               overlap_warnings(rules, d_change, d_member, d_roster,
                                _neighbor_roster(services, dp, year_plan, month_plan), dict_leader)]
+    if rules.pairs or rules.data['mix'] or rules.hours or rules.weekend or rules.general['use_period']:
+        d_cal, d_slot = read_slots(dp, rules)
+        l_dict.append(company_warnings(RosterCheck(rules, year_plan, month_plan, d_cal, d_slot, d_member, prep_assign_previous(
+            dp, year_plan, month_plan, quiet=True)), d_change, d_roster))
     return {seat: '。'.join(d[seat] for d in l_dict if seat in d) for seat in dict.fromkeys(seat for d in l_dict for seat in d)}
 
 
@@ -120,7 +128,8 @@ def _find_seat(row, d_roster, is_web):
 def check_replacement(config, year_plan, month_plan, d_request=None):
     """The swap requests for this month not applied yet, one row per seat -- the latest request
     wins. L_COL_REQUEST's columns plus id_member/name_jpn (new doctor), name_jpn_src (current
-    doctor), ok (can be applied), note (why not, or what applying does). d_request:
+    doctor), ok (can be applied), note (why not, or what applying does), pair (the same text for the two
+    rows of an exchange, which only go together; '' otherwise). d_request:
     read_replacement_requests()'s result, to read the requests once for several months."""
     services = get_services(config, SCOPE_DRIVE_FORMS)
     dp = prep_drive_paths(config, services, year_plan, month_plan, prefix_dir='', make_data_dir=False)
@@ -138,9 +147,10 @@ def check_replacement(config, year_plan, month_plan, d_request=None):
     # Latest request per seat wins, whichever way it came in
     d_replace = d_replace.drop_duplicates(subset=['date_duty'], keep='last')
 
-    l_row = []
+    l_row, set_applied = [], set()
     for _, row in d_replace.iterrows():
         row = row.to_dict()
+        row['pair'] = '' if not row['link'] else '{}/{}/{}'.format(row['requester'], row['timestamp'], '/'.join(sorted([row['date_duty'], row['link']])))
         is_web = row['source'] == 'web'
         row['id_member'] = row['id_member_web'] if is_web else dict_id.get(row['name_jpn_full'], np.nan)
         row['id_member'] = np.nan if pd.isna(row['id_member']) else float(row['id_member'])
@@ -155,13 +165,25 @@ def check_replacement(config, year_plan, month_plan, d_request=None):
         elif problem:
             row['ok'], row['note'] = False, problem
         elif seat is None:
+            set_applied.add(row['pair'])
             continue  # already applied
         else:
             row['date_duty'] = seat
             row['note'] = '担当なしにします' if pd.isna(row['id_member']) else ''
         l_row.append(row)
 
-    l_col = L_COL_REQUEST + ['id_member', 'name_jpn', 'name_jpn_src', 'ok', 'note']
+    # The two halves of an exchange are applied together or not at all
+    for row in l_row:
+        l_other = [other for other in l_row if other is not row and other['pair'] == row['pair']]
+        if row['pair'] and row['ok'] and not any(other['ok'] for other in l_other) and not (not l_other and row['pair'] in set_applied):
+            row['ok'], row['note'] = False, '交換するもう一方の枠（{}）を変更できません'.format(rules.slot_label(month_plan, slot_of(row['link']))) \
+                if l_other else '交換するもう一方の枠（{}）に、別の申請があります'.format(rules.slot_label(month_plan, slot_of(row['link'])))
+    for row in l_row:
+        if row['ok']:
+            row['note'] = '。'.join(text for text in (('{} との交換です'.format(rules.slot_label(month_plan, slot_of(row['link']))) if row['pair'] else ''),
+                                                     DICT_CONSENT.get(row['consent'], ''), row['note']) if text)
+
+    l_col = L_COL_REQUEST + ['id_member', 'name_jpn', 'name_jpn_src', 'ok', 'note', 'pair']
     d_replace_checked = pd.DataFrame(l_row, columns=l_col).reset_index(drop=True)
 
     dict_warning = _swap_warnings(services, dp, rules, year_plan, month_plan,
@@ -215,12 +237,22 @@ def replace_assignment(config, year_plan, month_plan, d_replace_checked=None):
             d_roster.loc[d_roster['date_duty'] == row['date_duty'], ['id_member', 'status']] = [
                 row['id_member'], 'unnecessary' if np.isnan(row['id_member']) else 'assigned']
 
+    rewrite_roster(services, dp, rules, year_plan, month_plan, d_roster, '交代を適用', d_member, utc_now_iso())
+    print('完了しました。')
+
+
+def rewrite_roster(services, dp, rules, year_plan, month_plan, d_roster, what, d_member=None, changed_at=None, event='replaced'):
+    """Make d_roster the month's roster: save it with its counts and scores worked out anew. what: for
+    the list of versions (script/versions.py). changed_at: script/swap.py::build_swap_spec. event: what the
+    progress panel takes it for, a change ('replaced') or a new roster ('assigned')."""
+    d_member = read_csv(services.drive, dp.id_month, 'member.csv') if d_member is None else d_member
     d_cal, d_slot = read_slots(dp, rules)
     d_score_past = read_csv(services.drive, dp.id_month, 'score_past.csv')
     if not set(rules.axes) <= set(d_score_past.columns):   # the rules have a new axis since
         d_score_past = past_score(dp, [int(i) for i in d_member['id_member']], rules, year_plan, month_plan)
     save_results(dp, rules, d_roster, d_slot, d_cal, d_member, read_member_matrix_csv(services.drive, dp.id_month, 'availability.csv'),
                  read_member_keyed_csv(services.drive, dp.id_month, 'lim_exact.csv'), _read_limits(services.drive, dp.id_month), d_score_past)
-    mark_progress(services.drive, dp.id_month, 'replaced')
-    publish_swap(services, dp, year_plan, month_plan, changed_at=utc_now_iso())
-    print('完了しました。')
+    release_manual_assign(services.drive, dp.id_month, d_roster)
+    write_note(dp, what)
+    mark_progress(services.drive, dp.id_month, event)
+    publish_swap(services, dp, year_plan, month_plan, changed_at=changed_at)

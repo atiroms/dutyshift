@@ -25,12 +25,12 @@ that: Google rewrites the address to `.../macros/u/1/s/...` and shows "現在、
 
 | File | Role |
 |---|---|
-| `Code.gs` | `doPost` (JSON API for the static page: `payload` / `submit` / `swap` / `swap_cancel`), `doGet` (serves the page itself, for links sent before the static page), `getPayload` (one doctor's month), `submitResponse` (validates and saves an answer), `submitSwap` / `cancelSwap` (swap requests). |
+| `Code.gs` | `doPost` (JSON API for the static page: `payload` / `submit` / `swap` / `swap_cancel` / `swap_reply` / `pin`), `doGet` (serves the page itself, for links sent before the static page), `getPayload` (one doctor's month), `submitResponse` (validates and saves an answer), `submitSwap` / `cancelSwap` (swap requests), `replySwap` (a colleague's 承諾 or 辞退), `setPin` (the page's PIN). |
 | `index.html` / `style.html` / `app.html` | The page: markup, CSS, and client JS. |
 | `art.html` | The header's twelve monthly pictures (inline SVG, one `<symbol>` per month). |
 | `appsscript.json` | Manifest: runs as the deploying user, accessible to anyone with the link. |
 | `build_page.py` | Builds the static page, `web/index.html`, pointed at `url_webapp` and named after the rules' 調査の名前 (`python gas/build_page.py`; `--api`/`--name` give both by hand, without reading Drive). |
-| `preview.py` | Renders the page locally with sample data, for design work: `python gas/preview.py`, or for other rules `--rules simple` (a template's name, or a JSON file exported from the 設定 tab). |
+| `preview.py` | Renders the page locally with sample data, for design work: `python gas/preview.py`, or for other rules `--rules simple` (a template's name, or a JSON file exported from the 設定 tab), with `--all` every feature the rules can add. |
 
 ## One-time setup
 
@@ -83,6 +83,13 @@ also goes on using a month's old folder for up to 6 hours after that was deleted
 `webform.json` and the saved answers keep the old fields (`ask_designation`, `designation`, …) next to
 the new ones (`questions`, `answers`) for that reason.
 
+The features of 設定 → 先生のページ (△, the cap on 不可 and its reason, the PIN, consent, exchanges, the
+deadline for requests, the calendar file) need a `Code.gs` from 2027-01-02 or later. The page offers one
+only if the script says it knows it (`features` in the payload, and the fields of `swap`), so with an
+older script they just don't appear. In the other direction, a page still open from before gets a
+message it can show when the script turns something down. So: deploy `Code.gs`, publish the page, then
+switch them on in the rules.
+
 To check that the deployed `Code.gs` knows an action, POST it with a made-up token: a known action
 answers "URL が正しくないか、…", an unknown one "不正なリクエストです。". Nothing is written.
 
@@ -129,6 +136,13 @@ from the editor as above.
    The old swap Google Form is still read for as long as `config.json` has `url_replace_form`.
    Nothing links to the form any more except calendar events up to January 2027; remove that key
    once those are over.
+   With 相手の承諾 on (設定 → 先生のページ), the doctor asked to take over sees the request on their own page,
+   marked 承諾の依頼 in the month switcher, and answers 承諾 or 辞退 (`swap_consent.json`). The 交代 tab
+   shows it and leaves requests without consent unticked; the operator still decides. Nobody is notified,
+   so the requesting doctor should tell them. With 枠の交換 on, one request trades two slots.
+
+A doctor who forgot their PIN asks the roster maker, who takes it off in the 回答状況 tab (click the doctor's
+row). `config/webform_pin.json` holds only salted hashes. Five wrong tries lock the page for 15 minutes.
 
 To revoke a URL (e.g. a link was forwarded by mistake), delete that doctor's entry from
 `members` in `webform_index.json`, then re-run Ask. They get a new token, and so a new URL.

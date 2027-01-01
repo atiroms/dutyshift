@@ -20,7 +20,17 @@ general         title (roster sheet), location (calendar events), survey_name, c
                 score_start (scores add up from {"month": 4} every year, or {"year", "month"}),
                 avoid_time_overlap (never two duties at the same time for one doctor), weight_wish (how
                 much a doctor's own target in the roster, the 2 of "2(1-3)", counts against evenness;
-                0: not at all)
+                0: not at all), weight_halves (how much one doctor's duties are spread evenly over the
+                month's first and second half; 0: not at all), use_period (the roster has the days a
+                doctor starts and leaves, date_from / date_to, and nobody is on duty outside them);
+                the survey: ask_reluctant (a fourth mark, △: can, but would rather not), max_ng_days
+                (the most days a doctor may make 不可 on top of their weekly schedule; null: any),
+                ask_ng_reason (a field for why), allow_pin (doctors may lock their page with a PIN);
+                swap requests: swap_consent (the doctor asked to take over agrees on their own page),
+                swap_exchange (two slots can be exchanged in one request; shows a doctor which slots the
+                colleague has), swap_days_before (none later than so many days before; null: any time),
+                swap_sort (who breaks the fewest rules comes first), page_ics (the page offers the
+                doctor's own duties as a calendar file)
 duties[]        key, name, short, start, end ("32:30" = 8:30 the next morning), mark (added to the
                 name on the sheet), and
     staff           {"月".."日", "祝", "指定日": "1" | "2" | "1-2" | "0-1"}: how many doctors;
@@ -33,6 +43,10 @@ duties[]        key, name, short, start, end ("32:30" = 8:30 the next morning), 
                     qualification, and then taken by doctors who do (on-call for a non-specialist)
     weekly          which columns of the weekly schedule rule it out
     form_same_as    Google Form only: not asked about, takes the answer given for this duty
+    hours_wd / hours_hd     overtime it counts as, in hours, on weekdays / holidays (null: start to end);
+    hours_off       hours less if the next day is a working day, which the doctor then has off
+    pay_wd / pay_hd         allowance for it, for the 集計 tab
+    code            what it is called in the time sheet the 集計 tab writes (empty: short)
 qualifications[] key (= a TRUE/FALSE column of the roster), name, name_not
 questions[]     key, label, yes, no: yes/no questions of the survey; max_yes / max_no: how many
                 duties a month a doctor answering so may get
@@ -47,7 +61,20 @@ axes[]          key (grp_<key> in the roster: who is compared with whom), name, 
 overlap[]       name, same_day, next_day, mode: "forbid" at most one of these for one doctor,
                 "avoid" if possible, "same" the same doctor takes all of them, "allow" may overlap
 close[]         key, name, duties, max of them within forbid_days days (and, if possible, within
-                avoid_days days), weight
+                avoid_days days), weight, by_member (the roster's column gap_<key> can give a doctor
+                another number of days than forbid_days)
+pairs[]         key (= a column of the roster, in which the names of other doctors are written), name,
+                duties, scope: "slot" in the same slot, "day" on the same day; mode: "forbid" never
+                together, "avoid" if possible not, "prefer" if possible together, "same" always; weight
+mix[]           name, who, duties, max, by, by_duties, mode: "forbid" / "avoid" (if possible), weight. Of
+                the doctors `who` at most max a day in these duties; and if there are any, somebody of
+                `by` the same day in by_duties (empty: the same duties). Who: ["title:resident",
+                "qual:specialist", "not:specialist" (without it)], any of them
+hours           {limit, column, mode} or null: at most so many hours of overtime (duties[].hours_wd ...) a
+                month for one doctor; the roster's column can give a doctor another limit
+weekend         {min, column, mode, duties, friday} or null: so many weekends without any of these duties
+                (empty: of all) for every doctor; friday: duties that spoil the weekend when held on its
+                Friday. The roster's column can give a doctor another number
 leader          {duty, column, team, sheet_days} or null: doctors of the team of the day's leader stay
                 out of this duty (script/ect_leader.py)
 weekly_slots    the weekly schedule's columns per weekday
@@ -76,25 +103,36 @@ HOLIDAY, PICKED = '祝', '指定日'
 L_WDAY = [dict_jpnday[i] for i in range(7)]
 L_STAFF_DAY = L_WDAY + [HOLIDAY, PICKED]
 OVERLAP_MODES = {'forbid': '禁止', 'avoid': 'なるべく避ける', 'same': '同じ先生にする', 'allow': '重なってもよい'}
+PAIR_MODES = {'forbid': 'いっしょにしない', 'avoid': 'なるべくいっしょにしない', 'prefer': 'なるべくいっしょにする', 'same': '必ずいっしょにする'}
+PAIR_SCOPES = {'slot': '同じ枠', 'day': '同じ日'}
+KEEP_MODES = {'forbid': '必ず守る', 'avoid': 'なるべく守る'}
 TARGET_MODES = {'even': '均等に割り振る', 'low': '下限に近づける', 'range': '上限・下限だけ守る'}
 
 _GENERAL = {'title': '', 'location': '', 'survey_name': '当直希望調査', 'contact': '当直係',
             'form_note': 'なるべく「不可」を少なくしていただくようにお願いします',
             'wday_holiday': ['土', '日'], 'date_holiday': [], 'score_start': {'month': 4}, 'avoid_time_overlap': True,
-            'weight_wish': 1.0}
+            'weight_wish': 1.0, 'weight_halves': 0.0, 'use_period': False,
+            'ask_reluctant': False, 'max_ng_days': None, 'ask_ng_reason': False, 'allow_pin': False,
+            'swap_consent': False, 'swap_exchange': False, 'swap_days_before': None, 'swap_sort': False, 'page_ics': False}
 _ITEM = {
     'duties': {'key': '', 'name': '', 'short': '', 'start': '08:30', 'end': '17:15', 'staff': {}, 'weeks': [], 'replaces': [],
-               'require': [], 'need': {}, 'backup_for': [], 'backup_without': '', 'weekly': [], 'form_same_as': '', 'mark': ''},
+               'require': [], 'need': {}, 'backup_for': [], 'backup_without': '', 'weekly': [], 'form_same_as': '', 'mark': '',
+               'hours_wd': None, 'hours_hd': None, 'hours_off': 0, 'pay_wd': 0, 'pay_hd': 0, 'code': ''},
     'qualifications': {'key': '', 'name': '', 'name_not': ''},
     'questions': {'key': '', 'label': '', 'yes': '可', 'no': '不可', 'max_yes': None, 'max_no': None},
     'titles': {'key': '', 'section': '', 'duties': [], 'fulltime': False, 'questions': []},
     'classes': {'key': '', 'name': '', 'duties': [], 'target': 'even'},
     'axes': {'key': '', 'name': '', 'weights': {}, 'weight_month': 0.001, 'weight_total': 0.01},
     'overlap': {'name': '', 'same_day': [], 'next_day': [], 'mode': 'forbid', 'weight': 1},
-    'close': {'key': '', 'name': '', 'duties': [], 'forbid_days': 0, 'avoid_days': 0, 'max': 1, 'weight': 1},
+    'close': {'key': '', 'name': '', 'duties': [], 'forbid_days': 0, 'avoid_days': 0, 'max': 1, 'weight': 1, 'by_member': False},
+    'pairs': {'key': '', 'name': '', 'duties': [], 'scope': 'day', 'mode': 'forbid', 'weight': 1},
+    'mix': {'name': '', 'who': [], 'duties': [], 'max': None, 'by': [], 'by_duties': [], 'mode': 'forbid', 'weight': 1},
     'sheet': {'name': '', 'duties': [], 'width': 80},
 }
 _LEADER = {'duty': '', 'column': 'ect_leader', 'team': 'team', 'sheet_days': []}
+_HOURS = {'limit': 80, 'column': 'hours_max', 'mode': 'avoid'}
+_WEEKEND = {'min': 1, 'column': 'free_weekends', 'mode': 'avoid', 'duties': [], 'friday': []}
+PERIOD_COLUMNS = ('date_from', 'date_to')
 
 
 ###############################################################################
@@ -139,6 +177,23 @@ def time_label(value):
     """'32:30' -> '翌08:30'."""
     minutes = parse_time(value)
     return ('翌' if minutes >= 24 * 60 else '') + format_time(minutes % (24 * 60) if minutes >= 24 * 60 else minutes)
+
+
+def parse_date(value):
+    """A date cell of the roster: '2027/4/1', '2027-04-01', or the day number Google Sheets keeps one as.
+    None for a blank one."""
+    text = _nfkc(value)
+    if value is None or text in ('', '-', 'nan', 'NaT'):
+        return None
+    match = re.match(r'(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})', text)
+    try:
+        if match:
+            return datetime.date(*(int(part) for part in match.groups()))
+        if re.fullmatch(r'\d{5}(\.0+)?', text):
+            return datetime.date(1899, 12, 30) + datetime.timedelta(days=int(float(text)))
+    except ValueError:
+        pass
+    raise ValueError('「{}」は日付として読めません（例：2027/4/1）'.format(value))
 
 
 def split_date_duty(date_duty):
@@ -213,6 +268,8 @@ def normalize(data):
         duty['staff'] = {day: _nfkc(duty['staff'].get(day)) for day in L_STAFF_DAY}
         duty['need'] = {q: int(n) for q, n in duty['need'].items() if n}
     out['leader'] = {**_LEADER, **copy.deepcopy(data['leader'])} if data.get('leader') else None
+    out['hours'] = {**_HOURS, **copy.deepcopy(data['hours'])} if data.get('hours') else None
+    out['weekend'] = {**copy.deepcopy(_WEEKEND), **copy.deepcopy(data['weekend'])} if data.get('weekend') else None
     out['weekly_slots'] = list(data.get('weekly_slots') or ['AM', 'PM', '当直'])
     return out
 
@@ -223,7 +280,9 @@ def _reference_lists(data, kind):
     l_ref = []
     if kind == 'duties':
         l_ref += [(d, f) for d in data['duties'] for f in ('replaces', 'backup_for', 'form_same_as')]
-        l_ref += [(t, 'duties') for name in ('titles', 'classes', 'close', 'sheet') for t in data[name]]
+        l_ref += [(t, 'duties') for name in ('titles', 'classes', 'close', 'pairs', 'mix', 'sheet') for t in data[name]]
+        l_ref += [(x, 'by_duties') for x in data['mix']]
+        l_ref += [(data['weekend'], f) for f in ('duties', 'friday')] if data['weekend'] else []
         l_ref += [(a, 'weights') for a in data['axes']]
         l_ref += [(o, f) for o in data['overlap'] for f in ('same_day', 'next_day')]
         l_ref += [(data['leader'], 'duty')] if data['leader'] else []
@@ -232,6 +291,13 @@ def _reference_lists(data, kind):
     elif kind == 'questions':
         l_ref += [(t, 'questions') for t in data['titles']]
     return l_ref
+
+
+WHO_KINDS = {'title': 'titles', 'qual': 'qualifications', 'not': 'qualifications'}   # mix[].who, by
+
+
+def _who_lists(data):
+    return [(x, f) for x in data['mix'] for f in ('who', 'by')]
 
 
 def rename_key(data, kind, old, new):
@@ -251,6 +317,14 @@ def rename_key(data, kind, old, new):
             container[field] = [renamed(k) for k in value if renamed(k) is not None]
         elif value == old:
             container[field] = new or ''
+    for container, field in _who_lists(data):
+        l_who = []
+        for who in container[field]:
+            when, _, key = who.partition(':')
+            if WHO_KINDS.get(when) == kind and key == old:
+                who = None if new is None else when + ':' + new
+            l_who += [who] if who is not None else []
+        container[field] = l_who
     if kind == 'duties' and data['leader'] and not data['leader']['duty']:
         data['leader'] = None
 
@@ -264,7 +338,7 @@ def validate(data):
     def warn(text): l_problem.append(('warning', text))
 
     dict_kind = {'duties': '枠', 'qualifications': '資格', 'questions': '質問', 'titles': '職名', 'classes': '回数の区分',
-                 'axes': '公平さの指標', 'close': '間隔の決まり'}
+                 'axes': '公平さの指標', 'close': '間隔の決まり', 'pairs': '先生の組み合わせ'}
     set_key = {}
     for name, kind in dict_kind.items():
         l_key = [item['key'] for item in data[name]]
@@ -316,6 +390,8 @@ def validate(data):
                 error(label + 'の開始は、翌日の 23:59 までにしてください')
         except ValueError as err:
             error(label + 'の時刻: ' + str(err))
+        if any(d[key] is not None and d[key] < 0 for key in ('hours_wd', 'hours_hd', 'hours_off', 'pay_wd', 'pay_hd')):
+            error(label + 'の時間数と手当は、0 以上にしてください')
         if any(w not in (1, 2, 3, 4, 5) for w in d['weeks']):
             error(label + 'の「第何週」は 1〜5 です')
         if bool(d['backup_for']) != bool(d['backup_without']):
@@ -374,7 +450,7 @@ def validate(data):
         warn('公平さの指標に点数が入っていません（担当の回数が均等になりません）')
     l_column = [key for key, _ in dict.fromkeys((key, kind) for key, _, kind in Rules(data).member_columns())]
     for key in sorted({k for k in l_column if l_column.count(k) > 1}):
-        error('名簿に「{}」という列が 2 つできます。資格、回数の区分、リーダーの列名が重ならないようにしてください'.format(key))
+        error('名簿に「{}」という列が 2 つできます。資格、回数の区分、リーダー、先生の組み合わせなどの列名が重ならないようにしてください'.format(key))
 
     # Rules
     set_backup = {d['key'] for d in data['duties'] if d['backup_for']}
@@ -391,6 +467,36 @@ def validate(data):
             warn('間隔の決まり「{}」に、枠がありません'.format(c['name']))
         if c['max'] < 1:
             error('間隔の決まり「{}」の回数は 1 以上です'.format(c['name']))
+    for x in data['pairs']:
+        label = '先生の組み合わせ「{}」'.format(x['name'])
+        if x['mode'] not in PAIR_MODES or x['scope'] not in PAIR_SCOPES:
+            error(label + 'の扱いが使えません')
+        if not x['duties']:
+            warn(label + 'に、枠がありません')
+        l_most = [max([parse_staff(t)[1] for t in d['staff'].values() if _is_staff(t)], default=0) for d in data['duties'] if d['key'] in x['duties']]
+        if x['scope'] == 'slot' and l_most and max(l_most) < 2:
+            warn(label + 'は「同じ枠」の決まりですが、2 名以上の枠を選んでいないため、働きません')
+    for x in data['mix']:
+        label = '顔ぶれの決まり「{}」'.format(x['name'])
+        if x['mode'] not in KEEP_MODES:
+            error('{}の扱い「{}」は使えません'.format(label, x['mode']))
+        if not x['who'] or not x['duties'] or (x['max'] is None and not x['by']):
+            warn(label + 'は、対象の先生・枠と、人数の上限か「いっしょに必要な先生」を選ぶまで働きません')
+        for who in x['who'] + x['by']:
+            when, _, key = who.partition(':')
+            if when not in WHO_KINDS or key not in set_key[WHO_KINDS[when]]:
+                error('{}が、ない職名か資格「{}」を指しています'.format(label, key or who))
+    for name, field, text in (('hours', 'limit', '時間外の上限'), ('weekend', 'min', '休みの週末の数')):
+        if data[name]:
+            if data[name]['mode'] not in KEEP_MODES:
+                error('{}の扱い「{}」は使えません'.format(text, data[name]['mode']))
+            if data[name][field] is not None and data[name][field] < 0:
+                error(text + 'は 0 以上です')
+            if not data[name]['column']:
+                error(text + 'の、名簿の列名がありません')
+    for key, text in (('max_ng_days', '「不可」にできる日数'), ('swap_days_before', '変更申請の締切の日数')):
+        if data['general'][key] is not None and data['general'][key] < 0:
+            error(text + 'は 0 以上です')
     set_shown = {key for column in data['sheet'] for key in column['duties']}
     for d in data['duties']:
         if data['sheet'] and d['key'] not in set_shown | set_unused:
@@ -438,7 +544,8 @@ class Rules:
         self.classes = {c['key']: c for c in self.data['classes']}
         self.axes = {a['key']: a for a in self.data['axes']}
         self.close = {c['key']: c for c in self.data['close']}
-        self.leader = self.data['leader']
+        self.pairs = {x['key']: x for x in self.data['pairs']}
+        self.leader, self.hours, self.weekend = self.data['leader'], self.data['hours'], self.data['weekend']
         self.weekly_slots = self.data['weekly_slots']
         self.sheet = self.data['sheet'] or [{**_ITEM['sheet'], 'name': d['name'], 'duties': [k]} for k, d in self.duty.items() if self.is_held(k)]
         # Duties needed only when nobody in their main duties has a qualification
@@ -459,6 +566,18 @@ class Rules:
     def duty_time(self, duty):
         """(start, end) in minutes from the duty's own midnight."""
         return parse_time(self.duty[duty]['start']), parse_time(self.duty[duty]['end'])
+
+    def duty_hours(self, duty, holiday, next_holiday):
+        """Hours of overtime one duty counts as on a day like this, next_holiday: the day after being off."""
+        d = self.duty[duty]
+        hours = d['hours_hd' if holiday else 'hours_wd']
+        if hours is None:
+            start, end = self.duty_time(duty)
+            hours = (end - start) / 60
+        return max(0.0, float(hours) - (0 if next_holiday else float(d['hours_off'] or 0)))
+
+    def duty_pay(self, duty, holiday):
+        return float(self.duty[duty]['pay_hd' if holiday else 'pay_wd'] or 0)
 
     def is_held(self, duty):
         """Whether the duty is ever held: one without any doctors on any day is kept for later."""
@@ -486,6 +605,10 @@ class Rules:
         was picked by hand."""
         staff = self.duty[duty]['staff']
         return parse_staff(staff[self.day_kind(wday, holiday)]) or (parse_staff(staff[PICKED]) if picked else None)
+
+    def staff_range(self, duty):
+        """[(min, max)] doctors of the kinds of day a duty is held on."""
+        return [parse_staff(text) for text in self.duty[duty]['staff'].values() if parse_staff(text)] or [(0, 0)]
 
     def can_pick_days(self, duty):
         """Whether the days of a duty are confirmed by hand when the survey is published."""
@@ -546,6 +669,14 @@ class Rules:
         for key in self.classes:
             d_slot['class_' + key] = [self.in_class(key, duty, holiday) for duty, holiday in zip(d_slot['duty'], d_slot['holiday'])]
         return d_slot
+
+    def slot_hours(self, d_slot, d_cal):
+        """{slot: hours of overtime it counts as}. The day after the month's last goes by its weekday."""
+        dict_off = {int(date): bool(holiday) for date, holiday in zip(d_cal['date'], d_cal['holiday'])}
+        date_last = max(dict_off)
+        dict_off[date_last + 1] = self.is_weekly_holiday((int(d_cal.loc[d_cal['date'] == date_last, 'wday'].iloc[0]) + 1) % 7)
+        return {key: self.duty_hours(duty, bool(holiday), dict_off.get(int(date) + 1, False))
+                for key, date, duty, holiday in zip(d_slot['date_duty'], d_slot['date'], d_slot['duty'], d_slot['holiday'])}
 
     # ------------------------------------------------------------ counts and scores
     def in_class(self, key, duty, holiday):
@@ -608,7 +739,19 @@ class Rules:
         l_col += [('active', '在籍', 'base')]
         l_col += [(c['key'], c['name'], 'limit') for c in self.data['classes']]
         l_col += [('grp_' + a['key'], a['name'], 'group') for a in self.data['axes']]
+        l_col += [('gap_' + c['key'], c['name'] + 'の間隔（日）', 'number') for c in self.data['close'] if c['by_member']]
+        l_col += [(self.hours['column'], '時間外の上限', 'number')] if self.hours else []
+        l_col += [(self.weekend['column'], '休みの週末', 'number')] if self.weekend else []
+        l_col += [(x['key'], x['name'], 'names') for x in self.data['pairs']]
+        l_col += list(zip(PERIOD_COLUMNS, ('入職日', '最終勤務日'), ('date', 'date'))) if self.general['use_period'] else []
         return l_col
+
+    def matches_who(self, member, l_who):
+        """Whether a doctor is one of mix[].who / by."""
+        def is_one(who):
+            when, _, key = who.partition(':')
+            return member['title_short'] == key if when == 'title' else as_flag(member.get(key)) == (when == 'qual')
+        return any(is_one(who) for who in l_who)
 
     # ------------------------------------------------------------ duties going together
     def overlap_groups(self, *l_mode):

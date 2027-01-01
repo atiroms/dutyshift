@@ -19,8 +19,9 @@ from script.webform import publish_webform, read_webform_spec, draft_personal_em
 
 # Grid column choices, shared by every availability grid this module creates (weekly-pattern,
 # holiday, and per-date-override grids alike) -- matches what script/collect.py parses
-# ('不可'/'可'/'希望' -> 0/1/2).
-l_availability_choice = ['不可', '可', '希望']
+# ('不可'/'できれば避けたい'/'可'/'希望' -> 0/0.5/1/2).
+def availability_choices(rules):
+    return ['不可'] + (['できれば避けたい'] if rules.general['ask_reluctant'] else []) + ['可', '希望']
 
 
 def form_filename(year_plan, month_plan):
@@ -211,7 +212,7 @@ def _create_google_form(services, dp, rules, year_plan, month_plan, d_cal_duty, 
         return {"title": title, "questionGroupItem": {
             "questions": [{"required": required, "rowQuestion": {"title": row}} for row in l_row],
             "grid": {"columns": {"type": "RADIO",
-                                 "options": [{"value": v} for v in l_availability_choice]}},
+                                 "options": [{"value": v} for v in availability_choices(rules)]}},
         }}
 
     # Name dropdown -- placeholder options for now; script/helper.py::generate_request_update_name_choices

@@ -51,7 +51,9 @@ SHIM = """<script>
       getPayload: function (token, ym) { call({ action: 'payload', t: token, ym: ym }); },
       submitResponse: function (ym, token, answer) { call({ action: 'submit', ym: ym, t: token, answer: answer }); },
       submitSwap: function (ym, token, request) { call({ action: 'swap', ym: ym, t: token, request: request }); },
-      cancelSwap: function (ym, token, slot) { call({ action: 'swap_cancel', ym: ym, t: token, slot: slot }); }
+      cancelSwap: function (ym, token, slot) { call({ action: 'swap_cancel', ym: ym, t: token, slot: slot }); },
+      replySwap: function (ym, token, key, reply) { call({ action: 'swap_reply', ym: ym, t: token, key: key, reply: reply }); },
+      setPin: function (ym, token, pin) { call({ action: 'pin', ym: ym, t: token, pin: pin }); }
     };
     return r;
   }

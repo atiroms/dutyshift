@@ -1,7 +1,7 @@
 
 """The 回答状況 step: who has answered the survey, reminders, closing it, and turning the answers into
 the availability matrix the optimizer works from (availability.csv: one row per slot, one column
-per doctor, 0 不可 / 1 可 / 2 希望). Reads either survey script/form.py makes."""
+per doctor, 0 不可 / 0.5 できれば避けたい, where the rules ask about it / 1 可 / 2 希望). Reads either survey script/form.py makes."""
 import base64
 from email.mime.text import MIMEText
 import numpy as np, pandas as pd
@@ -17,13 +17,13 @@ from script.form import form_filename, weekly_label
 from script.rules import month_rules, as_flag
 from script.webform import (
     read_webform_spec, read_webform_responses, read_webform_tokens, draft_personal_emails, member_url, norm_id_member, survey_base_url,
-    set_webform_closed, FILENAME_INDEX,
+    read_pin_members, set_webform_closed, FILENAME_INDEX,
 )
 
 # Form-answer text -> availability code, shared by both places below that turn a raw response
 # column into 0/1/2 (the weekly-pattern grid and the per-date-override grid parse the same three
-# choices -- see script/form.py::l_availability_choice).
-_DICT_AVAILABILITY_CODE = {'不可': 0, '可': 1, '希望': 2}
+# choices -- see script/form.py::availability_choices).
+_DICT_AVAILABILITY_CODE = {'不可': 0, 'できれば避けたい': 0.5, '可': 1, '希望': 2}
 
 def _set_survey_closed(services, id_config, year_plan, month_plan, spec_webform, path_form, close):
     """Close (or reopen) this month's survey, whichever kind "Ask" made."""
@@ -105,11 +105,20 @@ def _load_deadline(service_drive, id_month):
 
 def survey_status(config, year_plan, month_plan):
     """Read-only: who has answered so far. {'mode': 'webapp'|'form', 'is_open', 'deadline',
-    'rows': [{'id_member', 'name', 'answered', 'submitted_at', 'n_want', 'n_ng', 'request'}],
-    'n_target', 'n_answer'} -- one row per doctor the survey asks, latest answer each."""
+    'rows': [{'id_member', 'name', 'answered', 'submitted_at', 'n_want', 'n_ng', 'request', 'url', 'has_pin'}],
+    'n_target', 'n_answer', 'title', 'n_reluctant'} -- one row per doctor the survey asks, latest answer each.
+    url: their own page (None for a Google Form)."""
     services = get_services(config, SCOPE_DRIVE_FORMS_GMAIL)
     dp = prep_drive_paths(config, services, year_plan, month_plan, prefix_dir='', make_data_dir=False)
-    spec_webform, path_form, d_member, _, d_head, d_availability = _read_responses(services, dp, month_rules(dp), year_plan, month_plan)
+    rules = month_rules(dp)
+    spec_webform, path_form, d_member, _, d_head, d_availability = _read_responses(services, dp, rules, year_plan, month_plan)
+    dict_url, set_pin = {}, set()
+    if spec_webform is not None:
+        dict_config = load_drive_config(services.drive, dp.id_config)
+        if dict_config.get('url_page') or dict_config.get('url_webapp'):
+            dict_url = {i: member_url(survey_base_url(dict_config), token)
+                        for i, token in read_webform_tokens(services.drive, dp.id_config).items()}
+        set_pin = read_pin_members(services.drive, dp.id_config)
 
     dict_latest = {}
     for i in d_head.sort_values('unixtime').index:
@@ -118,19 +127,21 @@ def survey_status(config, year_plan, month_plan):
     for _, member in _targets(spec_webform, d_member).iterrows():
         i = dict_latest.get(member['name_jpn_full'])
         row = {'id_member': norm_id_member(member['id_member']), 'name': member['name_jpn_full'], 'answered': i is not None,
-               'submitted_at': '', 'n_want': None, 'n_ng': None, 'request': ''}
+               'submitted_at': '', 'n_want': None, 'n_ng': None, 'n_reluctant': None, 'request': '',
+               'url': dict_url.get(norm_id_member(member['id_member'])), 'has_pin': norm_id_member(member['id_member']) in set_pin}
         if i is not None:
             values = d_availability.loc[i]
             request = d_head.loc[i, 'request']
             row.update(submitted_at=format_local(d_head.loc[i, 'timestamp']),
-                       n_want=int((values == 2).sum()), n_ng=int((values == 0).sum()),
+                       n_want=int((values == 2).sum()), n_ng=int((values == 0).sum()), n_reluctant=int((values == 0.5).sum()),
                        request='' if pd.isna(request) else str(request))
         l_row.append(row)
     n_answer = sum(r['answered'] for r in l_row)
     return {'mode': 'webapp' if spec_webform is not None else 'form',
             'is_open': _is_open(services, dp, year_plan, month_plan, spec_webform, path_form),
             'deadline': _load_deadline(services.drive, dp.id_month),
-            'rows': l_row, 'n_target': len(l_row), 'n_answer': n_answer}
+            'rows': l_row, 'n_target': len(l_row), 'n_answer': n_answer, 'ask_reluctant': rules.general['ask_reluctant'],
+            'title': '{}年{}月 {}'.format(year_plan, month_plan, rules.general['survey_name'])}
 
 
 def set_survey_open(config, year_plan, month_plan, is_open):
@@ -288,7 +299,7 @@ def collect_availability(config, year_plan, month_plan):
 def _parse_form_responses(services, path_form, d_cal_duty, rules):
     """Google Form responses as (d_head, d_availability), row-aligned, one row per response:
     d_head has name_jpn_full, timestamp, request and one True/False/NaN column per question,
-    d_availability one 0/1/2/NaN column per date_duty (weekly pattern applied, then per-date
+    d_availability one 0/0.5/1/2/NaN column per date_duty (weekly pattern applied, then per-date
     answers on top). script/webform.py::read_webform_responses returns the same shape for the web
     app."""
     d_src = read_form_response(services, path_form)

@@ -27,7 +27,7 @@ from script.gui_base import (
     run_async, run_bg, scrollable, ym_label,
 )
 from script.rules import (
-    HOLIDAY, L_STAFF_DAY, L_WDAY, OVERLAP_MODES, PICKED, TARGET_MODES, Rules, builtin_rules, check_key, format_time, list_templates,
+    HOLIDAY, KEEP_MODES, L_STAFF_DAY, L_WDAY, OVERLAP_MODES, PAIR_MODES, PAIR_SCOPES, PICKED, TARGET_MODES, Rules, builtin_rules, check_key, format_time, list_templates,
     normalize, parse_staff, parse_time, rename_key, rules_state, save_rules, split_list, template, time_label, use_standard_rules,
     validate,
 )
@@ -525,7 +525,9 @@ def general_page(editor):
                 (list_field('', 'wday_holiday', lambda: [(day, day) for day in L_WDAY]), general, '毎週の休み'),
                 (_date_list_field('date_holiday', '国民の祝日のほかに毎年休みになる日を「12/29、12/30、12/31」のように書きます。'
                                   '国民の祝日は、調査を公開するときに自動で入ります。'), general, '毎年の休み'),
-                (_score_start_field(), general, '点数を数え始める月')]
+                (_score_start_field(), general, '点数を数え始める月'),
+                (flag_field('名簿に入職日・最終勤務日の列を作り、その前後には割り当てない', 'use_period',
+                            hint='月の途中で着任・退職する先生がいるときに使います。空欄の先生は、月の初めから終わりまで担当できます。'), general, '')]
     page = _Form(editor, lines)
     return _page(page), page.render
 
@@ -559,6 +561,13 @@ def duty_page(editor, month_summary):
             (list_field('', 'weekly', lambda: [(slot, slot) for slot in editor.data['weekly_slots']],
                         hint='週間スケジュール（名簿シートの weekly タブ）で、ここに選んだ欄のどれかが「×」の先生は、この枠が「不可」から始まります。'),
              duty, '週間スケジュールの欄'),
+            (number_field('', 'hours_wd', hint='時間外労働として数える時間です。空欄なら、開始から終了までの時間にします。呼ばれたときだけ働く枠は 0 か、'
+                          'ふだん働くおよその時間にしてください。宿日直許可のある枠の数え方は、病院の決まりに合わせてください。', blank=True), duty, '時間外の見込み（平日、時間）'),
+            (number_field('', 'hours_hd', blank=True), duty, '時間外の見込み（休日、時間）'),
+            (number_field('', 'hours_off', hint='翌日が平日で、明けに休めるときに差し引く時間です（例：8）。'), duty, '明けの休みで差し引く時間'),
+            (number_field('', 'pay_wd', hint='「集計」タブで、手当の合計を出すのに使います。', width=100), duty, '手当（平日、円）'),
+            (number_field('', 'pay_hd', width=100), duty, '手当（休日、円）'),
+            (text_field('', 'code', 90, '「集計」タブで書き出す出勤簿に入る記号です。空欄なら略称になります。'), duty, '出勤簿の記号'),
             (text_field('', 'mark', 130, '勤務表で、先生の名前のあとに付けます（例：(救急)）。'), duty, '勤務表で付ける印'),
             (choice_field('', 'form_same_as', lambda: [('', '（なし）')] + others(),
                           hint='Google Form での調査のときだけ使います。この枠は聞かず、選んだ枠への回答をそのまま使います。'), duty, 'Google Form で同じ回答とする枠'),
@@ -706,19 +715,47 @@ def together_page(editor):
         number_field('必ず守る日数', 'forbid_days', 100, '続くこの日数のあいだに、右の回数まで。0 なら決まりなし', whole=True),
         number_field('なるべく守る日数', 'avoid_days', 120, '続くこの日数のあいだに、できれば右の回数まで。0 なら決まりなし', whole=True),
         number_field('回数', 'max', 56, 'その日数のあいだに入ってよい回数', whole=True, minimum=1),
-        number_field('強さ', 'weight', 60, '「なるべく」どうしを比べるときの重み'), key_field(editor, 'close', width=100)], 'distance', name='新しい決まり', forbid_days=2)
+        number_field('強さ', 'weight', 60, '「なるべく」どうしを比べるときの重み'),
+        flag_field('先生ごと', 'by_member', 68, '名簿に「必ず守る日数」を先生ごとに変える列（gap_ と記号）を作ります。空欄の先生は、左の日数です'),
+        key_field(editor, 'close', width=100)], 'distance', name='新しい決まり', forbid_days=2)
+    table_pairs = ItemTable(editor, 'pairs', '決まり', lambda: [
+        text_field('名前', 'name', 200), list_field('対象の枠', 'duties', duties, 240, short=editor.short_names),
+        choice_field('単位', 'scope', lambda: list(PAIR_SCOPES.items()), 86, '「同じ枠」は、2 名以上が入る枠のなかでだけ見ます'),
+        choice_field('扱い', 'mode', lambda: list(PAIR_MODES.items()), 190),
+        number_field('強さ', 'weight', 60, '「なるべく」どうしを比べるときの重み'),
+        key_field(editor, 'pairs', '名簿の列名', 130, '相手の先生の名前を書く列です（どちらか一方の行に書けば足ります）')], 'pair', name='新しい決まり')
+    table_mix = ItemTable(editor, 'mix', '決まり', lambda: [
+        text_field('名前', 'name', 170), _who_field(editor, '対象の先生', 'who', 190, 'どれか 1 つに当てはまる先生です'),
+        list_field('対象の枠', 'duties', duties, 200, short=editor.short_names),
+        number_field('1 日の上限', 'max', 84, 'その日の対象の枠に入ってよい、対象の先生の人数。空欄なら上限なし', whole=True, blank=True),
+        _who_field(editor, '必要な先生', 'by', 190, '対象の先生が入る日に、だれか 1 人は必要な先生です。なしなら求めません'),
+        list_field('その先生の枠', 'by_duties', duties, 160, none='（対象の枠）', short=editor.short_names),
+        choice_field('扱い', 'mode', lambda: list(KEEP_MODES.items()), 120),
+        number_field('強さ', 'weight', 60, '「なるべく」どうしを比べるときの重み')], name='新しい決まり')
 
     def render():
         general.render()
-        table_overlap.render()
-        table_close.render()
+        for table in (table_overlap, table_close, table_pairs, table_mix):
+            table.render()
     return _page(
         _section('時間の重なり', '', general),
         _section('枠の組み合わせ', '「禁止」は、選んだ枠のうち 2 つ以上に同じ先生を入れません（例：「同じ日の当直」と「翌日の午前日直」）。「なるべく避ける」は、ほかに'
                             '方法がなければ入れます。「同じ先生にする」は、選んだ枠を 1 人の先生が続けて担当します。「重なってもよい」は、時間が重なっていても入れます。',
                  table_overlap),
         _section('枠どうしの間隔', '「3 日・1 回」なら、続く 3 日のあいだに 1 回まで、つまり中 2 日以上あけます。前の月の担当も考えに入れます。月ごとの調整は「割当」タブの'
-                            '「詳細設定」でもできます。', table_close)), render
+                            '「詳細設定」でもできます。', table_close),
+        _section('先生どうしの組み合わせ', '名簿に列ができ、そこに相手の先生の名前を「、」で区切って書きます。「いっしょにしない」「いっしょにする」などを決まりごとに選べます。',
+                 table_pairs),
+        _section('その日の顔ぶれ', '「若手は 1 日に 1 名まで」「専攻医が入る日は、指導医もだれか入る」のような決まりです。固定した先生がいる日は、固定を優先します。', table_mix)), render
+
+
+def _who_field(editor, title, key, width, hint):
+    """Doctors by title or qualification (mix[].who, by)."""
+    def options():
+        return [('title:' + title['key'], title['key']) for title in editor.data['titles']] \
+            + [(kind + ':' + q['key'], name) for q in editor.data['qualifications']
+               for kind, name in (('qual', q['name']), ('not', q['name_not'] or q['name'] + 'でない'))]
+    return list_field(title, key, options, width, hint)
 
 
 def count_page(editor):
@@ -736,18 +773,69 @@ def count_page(editor):
                            'score', name='新しい指標')
     wish = _Form(editor, lambda: [(number_field('', 'weight_wish', hint='名簿の回数の欄に「2(1〜3)」と書くと、2 回が目標、1〜3 回が上限・下限です。この目標をどれだけ大事に'
                                                 'するかです。0 なら考えに入れません。公平さの強さ（0.001〜0.1 くらい）と比べて決まります。'),
-                                   editor.data['general'], '先生ごとの目標回数を重んじる強さ')])
+                                   editor.data['general'], '先生ごとの目標回数を重んじる強さ'),
+                                  (number_field('', 'weight_halves', hint='先生ごとに、月の前半と後半の回数の差が 2 回以上にならないようにする強さです。1 くらいで使います。'
+                                                '0 なら考えに入れません。'), editor.data['general'], '前半と後半に分ける強さ')])
+    duties = lambda: editor.names('duties')
+    hours = _Optional(editor, 'hours', '1 か月の時間外の見込みに、上限を決める', lambda item: [
+        (number_field('', 'limit', hint='空欄なら、名簿に書いた先生だけに上限があります。', blank=True), item, '上限（時間）'),
+        (choice_field('', 'mode', lambda: list(KEEP_MODES.items())), item, '扱い'),
+        (text_field('', 'column', 150, 'ほかの上限にする先生だけ、この列に時間を書きます。'), item, '名簿の列名')])
+    weekend = _Optional(editor, 'weekend', '担当のない週末を、全員に作る', lambda item: [
+        (number_field('', 'min', whole=True), item, '1 か月に何回'),
+        (choice_field('', 'mode', lambda: list(KEEP_MODES.items())), item, '扱い'),
+        (list_field('', 'duties', duties, none='（すべての枠）', hint='ここに選んだ枠だけを担当と数えます。'), item, '数える枠'),
+        (list_field('', 'friday', duties, hint='土曜の朝までかかる枠など、金曜にあっても週末を休めないとみなす枠です。'), item, '金曜も数える枠'),
+        (text_field('', 'column', 150, 'ほかの回数にする先生だけ、この列に回数を書きます。'), item, '名簿の列名')])
 
     def render():
-        table_class.render()
-        table_axis.render()
-        wish.render()
+        for part in (table_class, table_axis, wish, hours, weekend):
+            part.render()
     return _page(
         _section('回数の区分', '名簿に、先生ごとの回数の上限・下限を書く列として加わります（例：3、1〜2、2(1〜3)、空欄は上限なし）。「均等に割り振る」は、下の指標が'
                           '均等になるように、1 人あたりの回数を決めます。', table_class),
         _section('公平さの指標', '担当ごとの点数です。先生どうしの点数の差が小さくなるように割り当てます。だれとだれを比べるかは、名簿の grp_ の列の番号で決めます（同じ番号'
                            'どうしを比べる。- は比べない）。強さが大きいほど、ほかの指標より優先します。', table_axis),
-        _section('先生ごとの目標', '', wish)), render
+        _section('先生ごとの回数', '', wish),
+        _section('時間外の上限', '枠ごとの時間は「枠」のページで決めます。当直・日直だけの見込みで、日中の残業やほかの病院での勤務は入りません。', hours),
+        _section('休みの週末', '土日のどちらにも担当がない週末を数えます。', weekend)), render
+
+
+class _Optional(_Form):
+    """A part of the rules that may be missing (None): a check box and, once ticked, its fields."""
+
+    def __init__(self, editor, key, title, lines, **dict_new):
+        def switch(data, value):
+            data[key] = normalize({key: {**dict_new, 'mode': 'avoid'}})[key] if value else None
+            debounced(self.render, 0)()   # once the check box is done with its click
+        line_use = Field(title, 0, lambda data: data[key] is not None, switch, None, '')
+        super().__init__(editor, lambda: [(line_use, editor.data, '')] + (lines(editor.data[key]) if editor.data[key] is not None else []))
+
+
+def doctor_page(editor):
+    """What the doctors' survey page offers."""
+    item = lambda: editor.data['general']
+    survey = _Form(editor, lambda: [
+        (flag_field('「△ できれば避けたい」も選べるようにする', 'ask_reluctant', hint='割り当ててもよいが、ほかに方法があれば避けます。'), item(), ''),
+        (number_field('', 'max_ng_days', hint='週間スケジュールで初めから「不可」の日は数えません。空欄なら上限なし。', whole=True, blank=True), item(), '「不可」にできる日数の上限'),
+        (flag_field('「不可」の理由を書く欄を出す', 'ask_ng_reason', hint='書かなくても回答できます。「回答状況」タブに出ます。'), item(), ''),
+        (flag_field('先生が自分のページに暗証番号を付けられるようにする', 'allow_pin',
+                    hint='URL を知っていても、暗証番号がないと開けなくなります。忘れた先生の暗証番号は、「回答状況」タブで消せます。'), item(), ''),
+        (flag_field('自分の担当をカレンダーに取り込むファイルを出す', 'page_ics', hint='勤務表ができたあと、自分の担当だけをスマートフォンのカレンダーなどに入れられます。'), item(), '')])
+    swap = _Form(editor, lambda: [
+        (flag_field('交代する相手の承諾も、ページで受け付ける', 'swap_consent', hint='申請すると、相手の先生のページに承諾するかを聞く欄が出ます。先生に自動で連絡はしないので、'
+                    '申請した先生から一声かけてもらってください。「交代」タブに、承諾したかどうかが出ます。'), item(), ''),
+        (flag_field('枠どうしの交換も申請できるようにする', 'swap_exchange',
+                    hint='「相手の○日と自分の○日を入れ替える」という申請です。交換する枠を選べるように、相手の先生が入っている枠がページに出ます。'), item(), ''),
+        (flag_field('無理の少ない先生から順に並べる', 'swap_sort', hint='交代する相手を選ぶ欄で、決まりに合わない点が少ない先生を上にします。'), item(), ''),
+        (number_field('', 'swap_days_before', hint='「3」なら担当日の 3 日前まで、「0」なら当日まで申請できます。空欄なら締め切りなし（過ぎた日の分も申請できます）。', whole=True, blank=True), item(), '申請の締め切り（担当日の何日前）')])
+
+    def render():
+        survey.render()
+        swap.render()
+    return _page(_section('希望調査と自分のページ', '回答ページ（ウェブアプリ）の機能です。Google Form での調査では使えません。変えたあとは、次に公開する月から'
+                          '効きます。使い始める前に、gas/ の Code.gs を新しいものにしてください（gas/README.md）。', survey),
+                 _section('交代の申請', '', swap)), render
 
 
 def sheet_page(editor):
@@ -911,7 +999,8 @@ def build_rules_panel(state):
         return '{}の場合：'.format(ym_label(year, month)) + ('、'.join(l_text) or '枠はありません') + ('。行わない枠：' + '・'.join(l_none) if l_none else '')
 
     l_page = [('基本', general_page(editor)), ('枠', duty_page(editor, month_summary)), ('資格・職名・質問', people_page(editor)),
-              ('兼務・間隔', together_page(editor)), ('回数・公平さ', count_page(editor)), ('勤務表・週間予定', sheet_page(editor)),
+              ('兼務・間隔', together_page(editor)), ('回数・公平さ', count_page(editor)), ('先生のページ', doctor_page(editor)),
+              ('勤務表・週間予定', sheet_page(editor)),
               ('準備・接続先', start_page(state, output, status))]
     nav, stack = QListWidget(), QStackedWidget()
     nav.setProperty('kind', 'nav')

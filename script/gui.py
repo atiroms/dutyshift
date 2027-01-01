@@ -4,7 +4,7 @@
 # build_app(state) is the one entry point main.py needs: one window with the target month and a
 # progress panel pinned on top (build_common_params_panel), and one tab per pipeline stage below,
 # plus the department's rules:
-#   [名簿 | 調査 | 回答状況 | 割当 | 通知・公開 | 交代 | 設定]
+#   [名簿 | 調査 | 回答状況 | 割当 | 通知・公開 | 交代 | 集計 | 設定]
 # What panels are made of -- background threads, dialogs, small widget builders -- is in
 # script/gui_base.py, the 設定 tab in script/gui_rules.py.
 #
@@ -36,7 +36,7 @@
 # ever has to open a browser for consent.
 ###############################################################################
 
-import calendar, datetime, re, sys
+import calendar, collections, datetime, re, sys
 
 from PyQt5.QtCore import QDate, QEvent, QObject, Qt, QUrl, pyqtSignal
 from PyQt5.QtGui import QBrush, QColor, QDesktopServices
@@ -48,19 +48,22 @@ from PyQt5.QtWidgets import (
 
 from script import theme
 from script.assign import L_PARAM_DAY, PARAMS_DEFAULT, month_params, optimize_count_and_assign, rule_params, seed_params
+from script.assign_view import load_assign_view, roster_counts, rule_warnings, unfilled_warnings
 from script.collect import collect_availability, draft_reminder, set_survey_open, survey_status
+from script.conflicts import DICT_KIND
 from script.drive_io import (
     load_config, get_services, prep_drive_paths, resolve_folder_id, get_file_web_link, read_json, write_json,
     SCOPE_DRIVE_FORMS, SCOPE_ALL, n_retry_api,
 )
+from script.export import month_image, month_text, read_month_table, save_month_pdf
 from script.form import prepare_form
 from script.gui_base import (
-    CollapsibleBox, Worker, action_row, append_text, confirm, date_label, debounced, fill_table, float_spin, guard_wheel, inform,
-    int_spin, jp_holiday_days, labeled, last_line, make_button, make_help, make_label, make_output, make_panel, make_status_label,
-    make_table, run_async, run_bg, scrollable, ym_label,
+    CollapsibleBox, Worker, action_row, append_text, ask_path, confirm, date_label, debounced, fill_table, float_spin, guard_wheel, inform,
+    int_spin, jp_holiday_days, labeled, last_line, make_button, make_dialog, make_help, make_label, make_output, make_panel, make_status_label,
+    make_table, pick, run_async, run_bg, scrollable, ym_label,
 )
 from script.gui_rules import build_rules_panel
-from script.helper import load_assign_view, write_manual_assign
+from script.helper import write_manual_assign
 from script.notify import (
     update_calendar, preview_calendar, create_assignment_sheet, draft_dropin_notification, draft_fixed_notification,
 )
@@ -68,8 +71,11 @@ from script.parameter import dict_jpnday
 from script.progress import STAGES, month_status, read_progress
 from script.replace import read_replacement_requests, check_replacement, check_swap_rules, replace_assignment
 from script.roster import add_missing_columns, prepare_roster
-from script.rules import parse_staff, survey_rules, time_label
+from script.rules import load_rules, parse_staff, survey_rules, time_label
+from script.stats import attendance_table, count_month, list_roster_months, period_table, save_table
 from script.swap import publish_swap
+from script.versions import change_seats, list_versions, restore_version, use_candidate, with_pins
+from script.webform import reset_pin
 
 
 ###############################################################################
@@ -592,10 +598,11 @@ def build_collect_panel(state):
     btn_reopen = QPushButton('受付を再開')
     status = make_status_label()
     state.l_button += [btn_refresh, btn_remind, btn_collect, btn_reopen]
-    table = make_table(['氏名', '回答', '提出日時', '◎ 希望', '× 不可', 'ご意見'])
+    table = make_table([])
     table.setWordWrap(True)
+    table.setCursor(Qt.PointingHandCursor)
     output = make_output()
-    loaded = {'ym': None, 'status': None}
+    loaded = {'ym': None, 'status': None, 'rows': []}   # rows: survey_status's, as the table has them
 
     def _render(result):
         loaded['status'] = result
@@ -606,11 +613,13 @@ def build_collect_panel(state):
         bar.setRange(0, max(result['n_target'], 1))
         bar.setValue(result['n_answer'])
         bar.setVisible(True)
-        rows = [[r['name'], '回答済み' if r['answered'] else '未回答', r['submitted_at'],
-                 '' if r['n_want'] is None else r['n_want'], '' if r['n_ng'] is None else r['n_ng'], r['request']]
-                for r in sorted(result['rows'], key=lambda r: r['answered'])]
-        colors = [None if r['answered'] else QColor(theme.ERROR) for r in sorted(result['rows'], key=lambda r: r['answered'])]
-        fill_table(table, rows, colors)
+        loaded['rows'] = sorted(result['rows'], key=lambda r: r['answered'])
+        l_count = [('◎ 希望', 'n_want')] + ([('△ 避けたい', 'n_reluctant')] if result['ask_reluctant'] else []) + [('× 不可', 'n_ng')]
+        l_head = ['氏名', '回答', '提出日時'] + [text for text, _ in l_count] + ['ご意見']
+        table.setColumnCount(len(l_head))
+        table.setHorizontalHeaderLabels(l_head)
+        fill_table(table, [[r['name'], '回答済み' if r['answered'] else '未回答', r['submitted_at']] + [r[key] for _, key in l_count] + [r['request']]
+                           for r in loaded['rows']], [None if r['answered'] else QColor(theme.ERROR) for r in loaded['rows']])
 
     def load(year_plan=None, month_plan=None):
         year_plan, month_plan = year_plan or state.year_plan, month_plan or state.month_plan
@@ -633,6 +642,29 @@ def build_collect_panel(state):
     def on_shown():
         if loaded['ym'] != state.ym:
             load()
+
+    def on_doctor(row, col):
+        """What can be done for one doctor: their own page, and passing its link on other than by email."""
+        result = loaded['status']
+        if result is None or loaded['ym'] != state.ym or not loaded['rows'][row]['url']:
+            return
+        r, menu = loaded['rows'][row], QMenu(table)
+        menu.addAction(r['name'] + ' 先生').setEnabled(False)
+        menu.addAction('この先生の回答ページを開く（代わりに入力するときなど）').triggered.connect(lambda: QDesktopServices.openUrl(QUrl(r['url'])))
+        menu.addAction('回答ページの URL をコピー').triggered.connect(lambda: QApplication.clipboard().setText(r['url']))
+        menu.addAction('お願いの文面をコピー（LINE などに貼り付け用）').triggered.connect(lambda: QApplication.clipboard().setText(
+            '{} 先生\n\n{}の回答をお願いします。{}\n{}\n\n※ 先生専用の URL です。ほかの方には渡さないでください。'.format(
+                r['name'], result['title'], '\n締切：' + result['deadline'] if result['deadline'] else '', r['url'])))
+        if r['has_pin']:
+            menu.addSeparator()
+            menu.addAction('暗証番号を消す（忘れたとき）').triggered.connect(lambda: on_reset_pin(r))
+        menu.exec_(table.viewport().mapToGlobal(table.visualItemRect(table.item(row, col)).bottomLeft()))
+    table.cellClicked.connect(on_doctor)
+
+    def on_reset_pin(r):
+        year_plan, month_plan = state.year_plan, state.month_plan
+        if confirm(state, '暗証番号を消す', '{} 先生の暗証番号を消します。URL だけで回答ページを開けるようになります。ご本人からの依頼か確かめてください。'.format(r['name']), '消す'):
+            run_async(state, output, lambda: reset_pin(state.config, r['id_member']), lambda _: load(year_plan, month_plan), status)
 
     def on_remind():
         year_plan, month_plan = state.year_plan, state.month_plan
@@ -666,7 +698,8 @@ def build_collect_panel(state):
     btn_reopen.clicked.connect(on_reopen)
     panel = make_panel(action_row(btn_refresh, btn_remind, btn_collect, btn_reopen,
                                make_help('「締め切って取り込む」は、受付を止めてから回答を取り込みます。取り込んだあとに回答が'
-                                     '変わることはありません。リマインダーは下書きだけ作成します（送信はしません）。'), status),
+                                     '変わることはありません。リマインダーは下書きだけ作成します（送信はしません）。'
+                                     '先生の行をクリックすると、その先生の回答ページを開いたり、お願いの文面をコピーしたりできます。'), status),
                    label_summary, bar, table, output)
     panel.on_shown = on_shown
     return panel
@@ -678,7 +711,7 @@ def build_collect_panel(state):
 ###############################################################################
 FILENAME_PRESETS = 'solver_presets.json'   # in config/: {name: settings}
 
-_DICT_AV_MARK = {2: '◎ 希望', 1: '○ 可', 0: '× 不可'}
+_DICT_AV_MARK = {2: '◎ 希望', 1: '○ 可', 0.5: '△ できれば避けたい', 0: '× 不可'}
 
 
 class _OptimizerSettings(QWidget):
@@ -690,7 +723,13 @@ class _OptimizerSettings(QWidget):
         self.rules = rules
         self.dict_number = {
             'c_assign_suboptimal': float_spin(0, step=0.00001), 'c_cnt_deviation': float_spin(0, step=0.01), 'c_cnt_limit': float_spin(0, step=0.1),
-            'c_closeduty': float_spin(0, step=0.00001), 'c_fill': float_spin(0, step=0.1), 'time_limit': int_spin(10, 10, 3600)}
+            'c_closeduty': float_spin(0, step=0.00001), 'c_fill': float_spin(0, step=0.1), 'time_limit': int_spin(10, 10, 3600),
+            'n_candidate': int_spin(1, 1, 5)}
+        if rules.general['ask_reluctant']:
+            self.dict_number['c_reluctant'] = float_spin(0, step=0.001)
+        if rules.pairs or rules.data['mix'] or rules.weekend or rules.general['weight_halves']:
+            self.dict_number['c_rule'] = float_spin(0, step=0.001)
+        self.dict_number['n_candidate'].setSuffix(' 案')
         self.dict_number['time_limit'].setSuffix(' 秒')
         self.w_type_limit = QComboBox()
         for value, text in (('soft', 'なるべく守る（守れないときは超えてもよい）'), ('hard', '必ず守る'), ('ignore', '考慮しない')):
@@ -737,8 +776,10 @@ class _OptimizerSettings(QWidget):
         row.addStretch()
         grid_weight = QGridLayout()
         grid_weight.setHorizontalSpacing(12)
-        for j, (key, text) in enumerate((('c_assign_suboptimal', '「可」の枠への割当'), ('c_cnt_deviation', '目標回数からのずれ'), ('c_cnt_limit', '回数の上限・下限の超過'),
-                                         ('c_closeduty', '間隔の近い担当'), ('c_fill', '空けてよい席を空けること'))):
+        l_weight = [('c_assign_suboptimal', '「可」の枠への割当'), ('c_reluctant', '「できれば避けたい」枠への割当'), ('c_cnt_deviation', '目標回数からのずれ'),
+                    ('c_cnt_limit', '回数の上限・下限の超過'), ('c_closeduty', '間隔の近い担当'), ('c_fill', '空けてよい席を空けること'),
+                    ('c_rule', '組み合わせなどの「なるべく」の外れ')]
+        for j, (key, text) in enumerate(item for item in l_weight if item[0] in self.dict_number):
             grid_weight.addWidget(QLabel(text), 0, j)
             grid_weight.addWidget(self.dict_number[key], 1, j)
         layout = QVBoxLayout(self)
@@ -751,6 +792,8 @@ class _OptimizerSettings(QWidget):
         row_limit.setSpacing(40)
         row_limit.addWidget(labeled('先生ごとの回数の上限・下限（名簿で指定）', self.w_type_limit))
         row_limit.addWidget(labeled('計算時間の上限（1 段階あたり）', self.dict_number['time_limit']))
+        row_limit.addWidget(labeled('作る案の数', self.dict_number['n_candidate'],
+                                    '2 以上にすると、担当の並びが違う案をいくつか作り、数字を見比べて選べます。その分、時間がかかります。'))
         row_limit.addStretch()
         layout.addLayout(row_limit)
         for title, edit in self.dict_text.values():
@@ -812,7 +855,8 @@ def _seats(slot, l_row, l_pin):
 
 
 def build_assign_panel(state):
-    view = {'ym': None, 'n_rules_saved': None, 'data': None}   # what the grid shows
+    # What the grid shows. candidate: the number of the roster shown of those to choose from, None for the month's
+    view = {'ym': None, 'n_rules_saved': None, 'data': None, 'candidate': None}
     pins = {}            # date_duty -> [id_member, ...], staged; written to assign_manual.csv on run
     dict_settings = {}   # 'yyyymm' -> that month's _OptimizerSettings, kept as long as the window is open
 
@@ -921,6 +965,14 @@ def build_assign_panel(state):
     slot_delegate = theme.SlotDelegate(grid)
     grid.setItemDelegate(slot_delegate)
     table_count = make_table(['氏名', '回数', '担当'])
+    table_candidate = make_table([])
+    table_candidate.setSelectionMode(QAbstractItemView.SingleSelection)
+    table_candidate.setSelectionBehavior(QAbstractItemView.SelectRows)
+    table_candidate.setCursor(Qt.PointingHandCursor)
+    btn_use = make_button('この案を使う', 'primary')
+    box_candidate = labeled('ほかの案', table_candidate, '行を選ぶと、その案を下の表に表示します。「この案を使う」を押すまで、いまの割当は変わりません。')
+    box_candidate.layout().addLayout(action_row(btn_use))
+    box_candidate.setVisible(False)
     list_warn = QListWidget()
     list_warn.setWordWrap(True)
     list_warn.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -935,11 +987,36 @@ def build_assign_panel(state):
     def _month_shown():
         return int(view['ym'][:4]), int(view['ym'][4:])
 
+    def _roster():
+        """The roster shown, as load_assign_view's 'assign'."""
+        return view['data']['assign'] if view['candidate'] is None else view['data']['candidates'][view['candidate']]['assign']
+
+    def _pins():
+        return pins if view['candidate'] is None else {}
+
+    def _pin_changes():
+        """What the doctors fixed by hand change in the month's roster: [(slot, doctors before, after)]."""
+        data, l_change = view['data'], []
+        for slot in data['slots'] if data['assign'] else []:
+            key = slot['date_duty']
+            l_now = [m for m, _ in data['assign'].get(key, []) if m is not None]
+            l_new = with_pins(slot, l_now, pins[key]) if pins.get(key) else l_now
+            if sorted(l_now) != sorted(l_new):
+                l_change.append((key, l_now, l_new))
+        return l_change
+
+    def _names(l_id):
+        return '・'.join(view['data']['members'].get(m, {}).get('name', str(m)) for m in l_id) or '（なし）'
+
+    def _pin_text():
+        l_change = [(view['data']['rules'].slot_label(_month_shown()[1], key), _names(before), _names(after)) for key, before, after in _pin_changes()]
+        return '\n'.join('  {}: {} → {}'.format(*change) for change in l_change[:20]) + ('\n  ほか {} 枠'.format(len(l_change) - 20) if len(l_change) > 20 else '')
+
     def _cell(slot):
         """A slot's cell: one chip per doctor, and what the tooltip says about them."""
         data, key = view['data'], slot['date_duty']
         item, l_chip, l_tip = QTableWidgetItem(), [], []
-        for id_member, state_seat, pinned in _seats(slot, data['assign'].get(key, []), pins.get(key, [])):
+        for id_member, state_seat, pinned in _seats(slot, _roster().get(key, []), _pins().get(key, [])):
             answer = data['availability'].get(key, {}).get(id_member)
             text = data['members'].get(id_member, {}).get('name', str(id_member)) if id_member is not None else '未定' if state_seat == 'skipped' else ''
             l_chip.append({'text': text, 'answer': answer, 'state': state_seat, 'pinned': pinned})
@@ -981,9 +1058,44 @@ def build_assign_panel(state):
                 grid.setItem(i, j, item)
                 n_chip = max(n_chip, n)
             grid.setRowHeight(i, theme.SlotDelegate.HEIGHT * n_chip)
-        n_pin = sum(len(l_id) for l_id in pins.values())
+        n_pin = sum(len(l_id) for l_id in _pins().values())
         label_pin.setText('固定 {} 件（最適化の実行時に保存）'.format(n_pin) if n_pin else '')
         btn_clear_pins.setVisible(bool(n_pin))
+
+    def show_lists():
+        """The counts and warnings of the roster shown, and the rosters to choose from."""
+        data, n = view['data'], view['candidate']
+        has_hours = bool(data['rules'].hours)
+        table_count.setColumnCount(4 if has_hours else 3)
+        table_count.setHorizontalHeaderLabels(['氏名', '回数'] + (['時間外（h）'] if has_hours else []) + ['担当'])
+        fill_table(table_count, [[c['name'], c['cnt']] + ([c['hours']] if has_hours else []) + [c['duties']]
+                                 for c in roster_counts(data, _roster())] if _roster() else [])
+        l_warning = data['warnings']
+        if n is not None and data['check']:
+            l_warning = unfilled_warnings(data['check'], _roster()) + rule_warnings(data['check'], data['check'].problems(
+                {key: [m for m, _ in l if m is not None] for key, l in _roster().items()}))
+        list_warn.clear()
+        list_warn.addItems(l_warning or ['（警告はありません）'])
+        l_candidate = data['candidates']
+        box_candidate.setVisible(bool(l_candidate))
+        btn_use.setVisible(n is not None)
+        if l_candidate:
+            l_head = ['案'] + [name for name, _ in l_candidate[0]['figures']]
+            table_candidate.setColumnCount(len(l_head))
+            table_candidate.setHorizontalHeaderLabels(l_head)
+            fill_table(table_candidate, [['案 {}{}'.format(i + 1, '（いまの割当）' if c['current'] else '')] + ['{:g}'.format(v) for _, v in c['figures']]
+                                         for i, c in enumerate(l_candidate)])
+            table_candidate.setFixedHeight(table_candidate.horizontalHeader().height() + sum(
+                table_candidate.rowHeight(i) for i in range(len(l_candidate))) + 20)   # with room for a scroll bar
+            n_row = n if n is not None else next((i for i, c in enumerate(l_candidate) if c['current']), None)
+            table_candidate.clearSelection() if n_row is None else table_candidate.selectRow(n_row)
+
+    def show_candidate(n):
+        view['candidate'] = None if view['data']['candidates'][n]['current'] else n
+        render()
+        show_lists()
+        show_note('' if view['candidate'] is None else '案 {} を表示しています。まだ採用していません。'.format(n + 1))
+    table_candidate.cellClicked.connect(lambda row, _: show_candidate(row))
 
     def show_note(text):
         label_view.setText(text)
@@ -991,7 +1103,8 @@ def build_assign_panel(state):
     show_note('')
 
     def clear():
-        view.update(ym=None, data=None)
+        view.update(ym=None, data=None, candidate=None)
+        box_candidate.setVisible(False)
         grid.clear()
         grid.setRowCount(0)
         grid.setColumnCount(0)
@@ -1010,21 +1123,22 @@ def build_assign_panel(state):
             clear()
 
         def run():
-            data = load_assign_view(state.config, year_plan, month_plan)
-            return {**data, 'params': month_params(state.config, year_plan, month_plan, data['rules'])}
+            def thresholds(rules):
+                dict_found['params'] = month_params(state.config, year_plan, month_plan, rules)
+                return dict_found['params'][0]['dict_closeduty_thresholds']
+            dict_found = {}
+            return {**load_assign_view(state.config, year_plan, month_plan, thresholds), **dict_found}
 
         def ok(data):
             if ym != state.ym:
                 return
-            view.update(ym=ym, n_rules_saved=n_rules_saved, data=data)
+            view.update(ym=ym, n_rules_saved=n_rules_saved, data=data, candidate=None)
             pins.clear()
             pins.update(data['manual'])
             render()
             show_settings()
             advanced.setVisible(True)
-            fill_table(table_count, [[c['name'], c['cnt'], c['duties']] for c in sorted(data['counts'], key=lambda c: -c['cnt'])])
-            list_warn.clear()
-            list_warn.addItems(data['warnings'] or ['（警告はありません）'])
+            show_lists()
             if data['assign']:
                 show_note('')
             elif data['availability']:
@@ -1040,7 +1154,7 @@ def build_assign_panel(state):
 
     def on_cell(row, col):
         data = view['data']
-        if data is None or view['ym'] != state.ym:
+        if data is None or view['ym'] != state.ym or view['candidate'] is not None:
             return
         l_duty, l_date = _cell_layout(data)
         date, duty = l_date[row], l_duty[col]
@@ -1057,11 +1171,24 @@ def build_assign_panel(state):
                 pins.pop(key, None)
             render()
 
-        def add(menu, id_member):
+        # What each doctor would break there, and how many other duties they have
+        dict_now = {s['date_duty']: [m for m, _, _ in _seats(s, data['assign'].get(s['date_duty'], []), pins.get(s['date_duty'], [])) if m is not None]
+                    for s in data['slots']}
+        l_doctor = data['check'].who_could(dict_now, key, l_pin, max(slot['cnt_max'], 1)) if data['check'] else \
+            [(i, []) for i in sorted(data['members'], key=lambda i: data['members'][i]['name']) if i not in l_pin]
+        n_duty = collections.Counter(m for k, l_id in dict_now.items() if k != key for m in l_id)
+
+        def add(menu, id_member, l_problem):
             """Fix this doctor to the slot; once it is full, in place of the one fixed last."""
-            menu.addAction(('' if menu is submenu_ng else '　') + data['members'][id_member]['full']).triggered.connect(
-                lambda: set_pins(l_pin[:max(slot['cnt_max'], 1) - 1] + [id_member]))
+            l_note = ['いまの担当'] if id_member in dict_now[key] else []
+            l_note += ['！' + DICT_KIND[p.kind] for p in l_problem if p.kind != 'answer' and p.level == 'hard']
+            l_note += [DICT_KIND[p.kind] for p in l_problem if p.level == 'soft' and p.kind != 'answer' and '！' + DICT_KIND[p.kind] not in l_note]
+            action = menu.addAction('{}{}\t{}'.format('' if menu is submenu_ng else '　', data['members'][id_member]['full'], '　'.join(
+                dict.fromkeys(l_note + ['{} 回'.format(n_duty[id_member])]))))
+            action.setToolTip('\n'.join(data['check'].describe(p) for p in l_problem))
+            action.triggered.connect(lambda: set_pins(l_pin[:max(slot['cnt_max'], 1) - 1] + [id_member]))
         menu, submenu_ng = QMenu(grid), None
+        menu.setToolTipsVisible(True)
         year, month = _month_shown()
         menu.addAction('{} {}'.format(date_label(year, month, date), data['rules'].label[duty])).setEnabled(False)
         for id_member in l_pin:
@@ -1069,18 +1196,18 @@ def build_assign_panel(state):
                 lambda _, i=id_member: set_pins([other for other in l_pin if other != i]))
         menu.addSeparator()
         dict_av = data['availability'].get(key, {})
-        l_member = [i for i in sorted(data['members'], key=lambda i: data['members'][i]['name']) if i not in l_pin]
-        for value, label in [(2, '◎ 希望'), (1, '○ 可')]:
-            l_pick = [i for i in l_member if dict_av.get(i) == value]
+        for value in (2, 1, 0.5):
+            l_pick = [(i, l) for i, l in l_doctor if dict_av.get(i) == value]
             if l_pick:
-                menu.addAction(label).setEnabled(False)
-                for id_member in l_pick:
-                    add(menu, id_member)
-        l_rest = [i for i in l_member if dict_av.get(i) not in (1, 2)]
+                menu.addAction(_DICT_AV_MARK[value]).setEnabled(False)
+                for id_member, l_problem in l_pick:
+                    add(menu, id_member, l_problem)
+        l_rest = [(i, l) for i, l in l_doctor if not dict_av.get(i)]
         if l_rest:
             submenu_ng = menu.addMenu('× 不可・回答なし（{} 名）'.format(len(l_rest)))
-            for id_member in l_rest:
-                add(submenu_ng, id_member)
+            submenu_ng.setToolTipsVisible(True)
+            for id_member, l_problem in l_rest:
+                add(submenu_ng, id_member, l_problem)
         menu.exec_(grid.viewport().mapToGlobal(grid.visualItemRect(grid.item(row, col)).center()))
     grid.cellClicked.connect(on_cell)
     btn_clear_pins.clicked.connect(lambda: (pins.clear(), render()))
@@ -1093,30 +1220,24 @@ def build_assign_panel(state):
     state.l_button += [button_load, button]
     button_load.clicked.connect(lambda: load())
 
-    def on_click():
-        year_plan, month_plan = state.year_plan, state.month_plan
-        if view['ym'] != state.ym or settings() is None:
-            inform(state, '最適化', '先に「割当を読み込む」で、この月の枠と固定を読み込んでください。')
-            return
-        try:
-            params = settings().values()
-        except ValueError as err:
-            inform(state, '詳細設定', str(err))
-            return
-        flags = (state.status or {}).get('flags', {})
-        if flags.get('dropin_sent') or flags.get('replaced'):
-            text = ('{} は、すでに暫定版の確認依頼を送っています{}。\n\n'
-                    '最適化をやり直すと、割当がすべて作り直されます。送付後に反映した交代や修正も上書きされます。'
-                    '残したい割当は、枠をクリックして固定してから実行してください。').format(
-                ym_label(year_plan, month_plan), '（交代も反映済み）' if flags.get('replaced') else '')
-            if not confirm(state, '最適化のやり直し', text, '最適化をやり直す'):
-                return
+    def has_gone_out():
+        return bool((state.status or {}).get('flags', {}).get('dropin_sent'))
+
+    def has_changes():
+        """Whether swaps or changes by hand went into the roster."""
+        return bool((state.status or {}).get('flags', {}).get('replaced'))
+
+    def change_roster(change, save_pins=True):
+        """Run change() -- whatever makes another roster the month's one, False if it didn't -- and take its sheet and
+        calendar along."""
+        year_plan, month_plan = _month_shown()
         dict_pin = {key: list(l_id) for key, l_id in pins.items()}
 
         def run():
-            write_manual_assign(state.config, year_plan, month_plan, dict_pin)
-            print('固定 {} 件を保存しました。'.format(sum(len(l_id) for l_id in dict_pin.values())))
-            if not optimize_count_and_assign(state.config, year_plan, month_plan, params):
+            if save_pins:
+                write_manual_assign(state.config, year_plan, month_plan, dict_pin)
+                print('固定 {} 件を保存しました。'.format(sum(len(l_id) for l_id in dict_pin.values())))
+            if change(year_plan, month_plan) is False:
                 return None
             # Keep the sheet in step with the roster, then see whether the calendar needs it too.
             print('\n--- 調整結果シートを更新')
@@ -1127,6 +1248,140 @@ def build_assign_panel(state):
             load(year_plan, month_plan)
             _publish_calendar(state, output, [(year_plan, month_plan, preview)], status)
         run_async(state, output, run, ok, status)
+
+    def read_settings():
+        if view['ym'] != state.ym or settings() is None:
+            inform(state, '最適化', '先に「割当を読み込む」で、この月の枠と固定を読み込んでください。')
+            return None
+        try:
+            return settings().values()
+        except ValueError as err:
+            inform(state, '詳細設定', str(err))
+            return None
+
+    def on_click():
+        params = read_settings()
+        if params is None:
+            return
+        if has_gone_out() or has_changes():
+            text = ('{} は、すでに{}。\n\n'
+                    '最適化をやり直すと、割当がすべて作り直されます。反映した交代や修正も上書きされます。'
+                    '残したい割当は、枠をクリックして固定してから実行してください。').format(
+                ym_label(*_month_shown()), '交代や手での修正を反映しています' if not has_gone_out() else
+                '暫定版の確認依頼を送っています' + ('（交代や修正も反映済み）' if has_changes() else ''))
+            if not confirm(state, '最適化のやり直し', text, '最適化をやり直す'):
+                return
+        change_roster(lambda year, month: optimize_count_and_assign(state.config, year, month, params))
+
+    def ask_change(title, text, ok_label):
+        """Whether to change part of the roster, having seen what the fixed doctors change."""
+        text_pin = _pin_text()
+        return confirm(state, title, text + ('\n\n固定により変わる枠:\n' + text_pin if text_pin else '')
+                       + ('\n\nこの月は、すでに暫定版の確認依頼を送っています。変更した枠の先生への連絡を忘れないでください。' if has_gone_out() else ''), ok_label)
+
+    def on_pins_only():
+        if ask_change('固定した先生だけを反映', '固定した枠だけを書き換えます。ほかの枠はそのままです。', '反映する'):
+            change_roster(lambda year, month: change_seats(state.config, year, month, {key: list(l_id) for key, l_id in pins.items()}))
+
+    def rebuild(scope, title, text):
+        params = read_settings()
+        if params is not None and ask_change(title, text, '作り直す'):
+            change_roster(lambda year, month: optimize_count_and_assign(state.config, year, month, {**params, 'n_candidate': 1}, scope))
+
+    def on_empty():
+        rebuild({}, '空いている枠だけを埋める', '担当の決まっていない枠だけを、あらためて割り当てます。ほかの枠はそのままです。')
+
+    def on_days():
+        year, month = _month_shown()
+        l_date = _cell_layout(view['data'])[1]
+        l_index = pick(state, '選んだ日だけ作り直す', '作り直す日を選んでください。ほかの日の担当はそのままです。', [date_label(year, month, d) for d in l_date], '次へ')
+        if l_index:
+            l_day = [l_date[i] for i in l_index]
+            rebuild({'days': l_day}, '選んだ日だけ作り直す', '{} の担当を作り直します。'.format('、'.join(date_label(year, month, d) for d in l_day)))
+
+    def on_members():
+        l_doctor = sorted(view['data']['members'].items(), key=lambda item: item[1]['full'])
+        l_index = pick(state, '選んだ先生の担当だけ作り直す', '担当を割り当て直す先生を選んでください。ほかの先生の担当は、そのまま残ります。',
+                       [m['full'] for _, m in l_doctor], '次へ')
+        if l_index:
+            rebuild({'members': [l_doctor[i][0] for i in l_index]}, '選んだ先生の担当だけ作り直す', '{} の担当を外し、空いた枠を割り当て直します。'.format(
+                '、'.join(l_doctor[i][1]['name'] for i in l_index)))
+
+    menu_part = QMenu()
+    dict_part = {name: menu_part.addAction(text) for name, text in (
+        ('pins', '固定した先生だけを反映（ほかはそのまま）'), ('empty', '空いている枠だけを埋める'), ('days', '選んだ日だけ作り直す…'), ('members', '選んだ先生の担当だけ作り直す…'))}
+    for name, run in (('pins', on_pins_only), ('empty', on_empty), ('days', on_days), ('members', on_members)):
+        dict_part[name].triggered.connect(lambda _, run=run: run())
+    btn_part, btn_history = QPushButton('一部だけ直す ▾'), QPushButton('変更履歴')
+    state.l_button += [btn_part, btn_history, btn_use]
+
+    def on_part():
+        if view['data'] is None or view['ym'] != state.ym or not view['data']['assign'] or view['candidate'] is not None:
+            inform(state, '一部だけ直す', 'いまの割当を表示しているときに使えます。' if view['candidate'] is not None else '先に割当を作ってください。')
+            return
+        dict_part['pins'].setEnabled(bool(_pin_changes()))
+        dict_part['empty'].setEnabled(any(status == 'skipped' for l in view['data']['assign'].values() for _, status in l))
+        menu_part.exec_(btn_part.mapToGlobal(btn_part.rect().bottomLeft()))
+    btn_part.clicked.connect(on_part)
+
+    def on_use():
+        n = view['candidate']
+        if n is not None and ask_plain('案 {} を使う'.format(n + 1), '案 {} を、この月の割当にします。'.format(n + 1), 'この案を使う'):
+            change_roster(lambda year, month: use_candidate(state.config, year, month, n), save_pins=False)
+    btn_use.clicked.connect(on_use)
+
+    def ask_plain(title, text, ok_label):
+        return confirm(state, title, text + ('\n\nこの月は、すでに暫定版の確認依頼を送っています。' if has_gone_out() else '')
+                       + ('\n反映した交代や手での修正も、置き換わります。' if has_changes() else '') + '\nいまの割当は「変更履歴」に残ります。', ok_label)
+
+    def on_history():
+        if view['data'] is None or view['ym'] != state.ym or not view['data']['assign']:
+            inform(state, '変更履歴', 'まだ割当がありません。')
+            return
+        year, month = _month_shown()
+        list_version, list_change = QListWidget(), QListWidget()
+        for widget in (list_version, list_change):
+            widget.setWordWrap(True)
+        btn_restore, btn_close = make_button('この版に戻す', 'primary'), QPushButton('閉じる')
+        btn_restore.setEnabled(False)
+        row = QHBoxLayout()
+        row.addStretch()
+        row.addWidget(btn_close)
+        row.addWidget(btn_restore)
+        columns = QSplitter(Qt.Horizontal)
+        columns.addWidget(labeled('割当の版', list_version))
+        columns.addWidget(labeled('一つ前の版からの変更', list_change))
+        label_state = make_label('履歴を読み込んでいます…', 'muted')
+        dialog = make_dialog(state, '{} の変更履歴'.format(ym_label(year, month)), label_state, columns, row, width=760, height=520)
+        l_version = []
+
+        def ok(result):
+            if not dialog.isVisible():
+                return
+            l_version.extend(result)
+            label_state.setText('' if result else '記録がありません。')
+            label_state.setVisible(not result)
+            list_version.addItems(['{:%m/%d %H:%M}　{}{}'.format(v['time'], v['what'], '（いまの割当）' if v['current'] else '') for v in result])
+            if result:
+                list_version.setCurrentRow(0)
+
+        def on_row(i):
+            list_change.clear()
+            if 0 <= i < len(l_version):
+                changes = l_version[i]['changes']
+                list_change.addItems(['（これより前の版はありません）'] if changes is None else ['{}: {} → {}'.format(*c) for c in changes] or ['（変更はありません）'])
+                btn_restore.setEnabled(not l_version[i]['current'])
+        list_version.currentRowChanged.connect(on_row)
+        btn_close.clicked.connect(dialog.reject)
+        btn_restore.clicked.connect(dialog.accept)
+        dialog.list_version = list_version
+        run_bg(state, lambda: list_versions(state.config, year, month), ok,
+               lambda tb: label_state.setText('読み込めませんでした：' + last_line(tb)) if dialog.isVisible() else None)
+        if dialog.exec_() and l_version:
+            version = l_version[list_version.currentRow()]
+            if ask_plain('前の版に戻す', '{:%m/%d %H:%M} の割当（{}）に戻します。'.format(version['time'], version['what']), 'この版に戻す'):
+                change_roster(lambda *_: restore_version(state.config, year, month, version['name']), save_pins=False)
+    btn_history.clicked.connect(on_history)
     button.clicked.connect(on_click)
 
     right = QSplitter(Qt.Vertical)
@@ -1141,11 +1396,11 @@ def build_assign_panel(state):
     right.setHandleWidth(14)
     splitter.setMinimumHeight(380)
 
-    panel = make_panel(action_row(button_load, button,
-                                  make_help('枠をクリックすると、その枠に入れる先生を固定できます。色と記号はその先生の回答です'
-                                            '（◎ 希望・○ 可・× 不可）。オレンジの囲みは固定した枠です。'),
+    panel = make_panel(action_row(button_load, button, btn_part, btn_history,
+                                  make_help('枠をクリックすると、その枠に入れる先生を固定できます。先生は、決まりに触れない順に並びます（！は必ず守る決まり）。'
+                                            '色と記号はその先生の回答です（◎ 希望・○ 可・× 不可）。オレンジの囲みは固定した枠です。'),
                                   status, label_pin, btn_clear_pins),
-                       label_view, splitter, advanced, output)
+                       label_view, box_candidate, splitter, advanced, output)
     btn_clear_pins.setVisible(False)
     shown = {'presets': False}
 
@@ -1213,6 +1468,45 @@ def build_notify_panel(state):
         year_plan, month_plan = state.year_plan, state.month_plan
         run_async(state, output, lambda: draft_fixed_notification(state.config, year_plan, month_plan), status=status)
 
+    # To print or pass on: a file, or the clipboard
+    label_share = make_label('', 'muted')
+
+    def with_table(use):
+        """Read the month's roster, then use(table, year, month)."""
+        year_plan, month_plan = state.year_plan, state.month_plan
+        label_share.setText('割当を読み込んでいます…')
+
+        def ok(table):
+            label_share.setText('')
+            use(table, year_plan, month_plan)
+
+        def ng(tb):
+            label_share.setText('この月の割当はまだありません。' if 'FileNotFoundError' in tb else 'できませんでした：' + last_line(tb))
+        run_bg(state, lambda: read_month_table(state.config, year_plan, month_plan), ok, ng)
+
+    def copied(what):
+        label_share.setText(what + 'をコピーしました。貼り付けて使えます。')
+
+    def on_pdf(table, year, month):
+        path = ask_path(state, 'PDF に保存', '{}_{:04d}{:02d}.pdf'.format(table.title.split('　', 1)[-1], year, month), 'PDF (*.pdf)')
+        if path:
+            save_month_pdf(table, path)
+            label_share.setText('保存しました：' + path)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+
+    def on_csv(table, year, month):
+        path = ask_path(state, 'CSV に保存', '{}_{:04d}{:02d}.csv'.format(table.title.split('　', 1)[-1], year, month), 'CSV (*.csv)')
+        if path:
+            save_table(path, table.header, table.rows)
+            label_share.setText('保存しました：' + path)
+    l_share = []
+    for text, use in (('印刷用の PDF に保存', on_pdf), ('CSV に保存', on_csv),
+                      ('画像をコピー', lambda table, *_: (QApplication.clipboard().setImage(month_image(table)), copied('画像'))),
+                      ('文面をコピー', lambda table, _, month: (QApplication.clipboard().setText(month_text(table, month)), copied('文面')))):
+        l_share.append(QPushButton(text))
+        l_share[-1].clicked.connect(lambda _, use=use: with_table(use))
+    state.l_button += l_share
+
     btn_sheet.clicked.connect(on_sheet)
     btn_open_sheet.clicked.connect(on_open_sheet)
     btn_dropin.clicked.connect(on_dropin)
@@ -1227,7 +1521,7 @@ def build_notify_panel(state):
         layout.setSpacing(14)
         label_number = make_label(str(number), 'number')
         label_number.setAlignment(Qt.AlignCenter)
-        layout.addLayout(action_row(label_number, make_label(title, 'title'), make_help(description)))
+        layout.addLayout(action_row(*([label_number] if number else []), make_label(title, 'title'), make_help(description)))
         layout.addLayout(action_row(*widgets))
         return card
 
@@ -1243,7 +1537,134 @@ def build_notify_panel(state):
             step(4, '確定通知', '確定した勤務表のお知らせメールを下書きします（送信はしません）。', btn_fixed)]):
         grid_step.addWidget(card, i // 2, i % 2)
         grid_step.setColumnStretch(i % 2, 1)
+    grid_step.addWidget(step(None, '印刷・共有', '掲示用の PDF（A4 1 枚）や、LINE などに貼り付ける画像・文面を作ります。どこにも送信しません。',
+                             *l_share, label_share), 2, 0, 1, 2)
     return make_panel(grid_step, action_row(status), output)
+
+
+###############################################################################
+# 集計: counts, hours and allowances over several months
+###############################################################################
+def build_stats_panel(state):
+    w_from, w_to = QComboBox(), QComboBox()
+    for combo in (w_from, w_to):
+        combo.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+    btn_save, btn_attendance = QPushButton('集計を CSV に保存'), QPushButton('勤怠表を CSV に保存')
+    label_note = make_label('', 'muted')
+    label_note.setWordWrap(True)
+    table = make_table([], stretch_last=False)
+    table.setSortingEnabled(True)
+    table.setItemDelegate(theme.BarDelegate(table))
+    cache = {}   # (year, month) -> stats.py::MonthCount or None, until the roster may have changed
+    shown = {'header': [], 'rows': [], 'n_rules_saved': None, 'period': None, 'loading': False}
+
+    def period():
+        return w_from.currentData(), w_to.currentData()
+
+    def render(l_month, l_count):
+        l_found = [c for c in l_count if c is not None]
+        shown['header'], shown['rows'] = period_table(l_found) if l_found else ([], [])
+        table.setSortingEnabled(False)
+        table.clearContents()
+        table.setColumnCount(len(shown['header']))
+        table.setHorizontalHeaderLabels(shown['header'])
+        table.setRowCount(len(shown['rows']))
+        for j in range(len(shown['header'])):
+            high = max([row[j] for row in shown['rows']] or [0]) if j else 0
+            for i, row in enumerate(shown['rows']):
+                item = QTableWidgetItem()
+                item.setData(Qt.DisplayRole, row[j])   # a number stays one, for sorting
+                if j:
+                    item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                    item.setData(theme.BarDelegate.ROLE, row[j] / high if high else 0)
+                table.setItem(i, j, item)
+        table.setSortingEnabled(True)
+        table.sortItems(1, Qt.DescendingOrder) if shown['rows'] else None
+        l_none = [ym_label(*ym) for ym, c in zip(l_month, l_count) if c is None]
+        label_note.setText('　'.join(text for text in (
+            '{} か月分'.format(len(l_found)) if l_found else '割当のある月がありません。', '割当がない月：' + '、'.join(l_none) if l_none else '') if text))
+
+    def load():
+        first, last = period()
+        if first is None or last is None:
+            return
+        if first > last:
+            label_note.setText('期間の始まりが終わりより後になっています。')
+            return
+        l_month, ym = [], first
+        while ym <= last:
+            l_month.append(ym)
+            ym = _next_month(*ym)
+        l_month = l_month[-24:]
+        label_note.setText('集計しています…')
+        shown['period'] = (first, last)
+
+        def run():
+            for year, month in l_month:
+                if (year, month) not in cache:
+                    cache[year, month] = count_month(state.config, year, month)
+            return [cache[ym] for ym in l_month]
+        run_bg(state, run, lambda l_count: render(l_month, l_count) if period() == (first, last) else None,
+               lambda tb: label_note.setText('集計できませんでした：' + last_line(tb)))
+    w_from.activated.connect(lambda _: load())
+    w_to.activated.connect(lambda _: load())
+
+    def on_shown():
+        """Offer the months there are; at first, from where the scores are added up from to the target month."""
+        for ym in [ym for ym in cache if ym >= _this_month() or ym == (state.year_plan, state.month_plan)]:
+            del cache[ym]
+        if shown['n_rules_saved'] != state.n_rules_saved:
+            cache.clear()
+            shown['n_rules_saved'] = state.n_rules_saved
+        target = (state.year_plan, state.month_plan)
+        label_note.setText('割当のある月を調べています…')
+
+        def run():
+            services = get_services(state.config, SCOPE_DRIVE_FORMS)
+            return list_roster_months(state.config), load_rules(services.drive, resolve_folder_id(services.drive, 'config')).score_start(*target)
+
+        def ok(result):
+            l_month, start = result
+            l_month = sorted({*l_month, target})
+            first, last = period()
+            for combo, value in ((w_from, first if first in l_month else next(ym for ym in l_month if ym >= min(start, target))), (w_to, target)):
+                combo.clear()
+                for ym in l_month:
+                    combo.addItem(ym_label(*ym), ym)
+                combo.setCurrentIndex(l_month.index(value))
+            load()
+        run_bg(state, run, ok, lambda tb: label_note.setText('読み込めませんでした：' + last_line(tb)))
+
+    def on_save():
+        if not shown['rows']:
+            inform(state, '集計', '保存する集計がありません。')
+            return
+        path = ask_path(state, '集計を CSV に保存', '集計_{:04d}{:02d}-{:04d}{:02d}.csv'.format(*shown['period'][0], *shown['period'][1]), 'CSV (*.csv)')
+        if path:
+            save_table(path, shown['header'], shown['rows'])
+            label_note.setText('保存しました：' + path)
+
+    def on_attendance():
+        year, month = state.year_plan, state.month_plan
+
+        def ok(result):
+            if result is None:
+                inform(state, '勤怠表', '{} の割当はまだありません。'.format(ym_label(year, month)))
+                return
+            path = ask_path(state, '勤怠表を CSV に保存', '勤怠表_{:04d}{:02d}.csv'.format(year, month), 'CSV (*.csv)')
+            if path:
+                save_table(path, *result)
+                label_note.setText('保存しました：' + path)
+        run_bg(state, lambda: attendance_table(state.config, year, month), ok, lambda tb: label_note.setText('できませんでした：' + last_line(tb)))
+    btn_save.clicked.connect(on_save)
+    btn_attendance.clicked.connect(on_attendance)
+    state.l_button += [btn_save, btn_attendance]
+    panel = make_panel(action_row(QLabel('期間'), w_from, QLabel('〜'), w_to, btn_save, btn_attendance,
+                                  make_help('先生ごとの担当回数を、期間を通して数えます。列の見出しを押すと並べ替えます。時間外の見込みと手当は、「設定」タブの「枠」で決めた'
+                                            '部署だけに出ます。勤怠表は、上で選んでいる対象月の 1 か月分で、先生ごと・日ごとに、枠のコードを並べたものです。')),
+                       label_note, table)
+    panel.on_shown = on_shown
+    return panel
 
 
 ###############################################################################
@@ -1276,14 +1697,16 @@ def build_replace_panel(state):
         rows, l_key = [], []
         for (year, month), df in dict_df.items():
             for idx, r in df.iterrows():
-                l_key.append((year, month, idx, bool(r['ok'])))
+                l_key.append((year, month, idx, bool(r['ok']), r['pair']))
                 rows.append([year, month, r])
+        checked['rows'] = []
         table.setRowCount(len(rows))
         for i, (year, month, r) in enumerate(rows):
             item_check = QTableWidgetItem('')
             if r['ok']:
                 item_check.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
-                item_check.setCheckState(Qt.Checked)
+                # Without the other doctor's consent, applying it is a decision of its own
+                item_check.setCheckState(Qt.Unchecked if r['consent'] in ('waiting', 'no') else Qt.Checked)
             else:
                 item_check.setFlags(Qt.ItemIsEnabled)
                 item_check.setText('—')
@@ -1303,6 +1726,15 @@ def build_replace_panel(state):
         table.resizeRowsToContents()
         n_ok = sum(1 for k in l_key if k[3])
         label_result.setText('未反映の交代 {} 件（適用できるもの {} 件）'.format(len(l_key), n_ok) if l_key else '未反映の交代はありません。')
+
+    def on_tick(item):
+        """The two halves of an exchange go together."""
+        if item.column() == 0 and item.row() < len(checked['rows']) and checked['rows'][item.row()][4]:
+            for i, key in enumerate(checked['rows']):
+                if key[3] and key[:2] == checked['rows'][item.row()][:2] and key[4] == checked['rows'][item.row()][4] \
+                        and table.item(i, 0).checkState() != item.checkState():
+                    table.item(i, 0).setCheckState(item.checkState())
+    table.itemChanged.connect(on_tick)
 
     def on_check():
         def run():
@@ -1334,7 +1766,7 @@ def build_replace_panel(state):
 
     def on_apply():
         dict_pick = {}
-        for i, (year, month, idx, ok_row) in enumerate(checked['rows']):
+        for i, (year, month, idx, ok_row, _) in enumerate(checked['rows']):
             item = table.item(i, 0)
             if ok_row and item is not None and item.checkState() == Qt.Checked:
                 dict_pick.setdefault((year, month), []).append(idx)
@@ -1467,6 +1899,7 @@ def build_app(state):
         ('assign',  '割当',       build_assign_panel(state)),
         ('notify',  '通知・公開', build_notify_panel(state)),
         ('replace', '交代',       build_replace_panel(state)),
+        ('stats',   '集計',       build_stats_panel(state)),
         ('rules',   '設定',       build_rules_panel(state)),
     ]
     tabs = QTabWidget()
